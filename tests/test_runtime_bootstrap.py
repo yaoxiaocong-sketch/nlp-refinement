@@ -31,7 +31,7 @@ class RuntimeBootstrapTests(unittest.TestCase):
         self.wheel_bytes = self.make_wheel("0.9.0")
         self.wheel_sha256 = hashlib.sha256(self.wheel_bytes).hexdigest()
         self.release = {
-            "schema_version": "nlp-refinement-runtime-release/v3",
+            "schema_version": "nlp-refinement-runtime-release/v4",
             "package_name": "nlp-refinement-cli",
             "version": "0.9.0",
             "requires_python": ">=3.11",
@@ -41,10 +41,14 @@ class RuntimeBootstrapTests(unittest.TestCase):
                 "sha256": self.wheel_sha256,
                 "size_bytes": len(self.wheel_bytes),
             },
-            "commands": ["nlp-refinement"],
+            "commands": ["nlp-refinement", "nlp-refinement-controller"],
             "tui_native_capability": {
                 "interface_version": "nlp-refinement-tui-native/v1",
                 "required_subcommands": list(self.module.TUI_NATIVE_SUBCOMMANDS),
+            },
+            "foreground_controller_capability": {
+                "interface_version": "nlp-refinement-foreground-controller/v1",
+                "required_subcommands": list(self.module.CONTROLLER_SUBCOMMANDS),
             },
         }
 
@@ -67,18 +71,28 @@ class RuntimeBootstrapTests(unittest.TestCase):
     def write_script_dir(root: Path) -> Path:
         script_dir = root / "scripts"
         script_dir.mkdir()
-        for command in ("nlp-refinement",):
+        for command in ("nlp-refinement", "nlp-refinement-controller"):
             (script_dir / command).write_text("fixture", encoding="utf-8")
         return script_dir
 
-    def compatible_identity(self, script_dir: Path) -> dict[str, object]:
+    def compatible_identity(self, executable: Path) -> dict[str, object]:
+        if executable.name == "nlp-refinement-controller":
+            return {
+                "schema_version": "nlp-refinement-controller-runtime-identity/v1",
+                "distribution_name": "nlp-refinement-cli",
+                "distribution_version": "0.9.0",
+                "interface_version": "nlp-refinement-foreground-controller/v1",
+                "commands": list(self.module.CONTROLLER_SUBCOMMANDS),
+                "executable": str(executable),
+                "no_target_write_attestation": True,
+            }
         return {
             "schema_version": "nlp-refinement-runtime-identity/v1",
             "distribution_name": "nlp-refinement-cli",
             "distribution_version": "0.9.0",
             "interface_version": "nlp-refinement-tui-native/v1",
             "commands": list(self.module.TUI_NATIVE_SUBCOMMANDS),
-            "executable": str(script_dir / "nlp-refinement"),
+            "executable": str(executable),
             "no_model_call_attestation": True,
             "no_target_write_attestation": True,
         }
@@ -172,7 +186,7 @@ class RuntimeBootstrapTests(unittest.TestCase):
                     apply=True,
                     download=download,
                     run_command=lambda command: commands.append(command),
-                    read_runtime_identity=lambda executable: self.compatible_identity(script_dir),
+                read_runtime_identity=self.compatible_identity,
                     script_dir=script_dir,
                 )
 
@@ -200,7 +214,7 @@ class RuntimeBootstrapTests(unittest.TestCase):
                     apply=True,
                     download=lambda url, limit: release_bytes if url.endswith(".json") else self.wheel_bytes,
                     run_command=lambda command: commands.append(command),
-                    read_runtime_identity=lambda executable: self.compatible_identity(script_dir),
+                read_runtime_identity=self.compatible_identity,
                     script_dir=script_dir,
                 )
 

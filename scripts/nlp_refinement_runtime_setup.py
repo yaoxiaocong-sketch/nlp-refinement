@@ -104,13 +104,19 @@ def run(*, plugin_root: Path, apply: bool) -> dict[str, object]:
     commands = tuple(bootstrap.REQUIRED_COMMANDS)
     observed_versions = {command: _command_version(command) for command in commands}
     executable = shutil.which("nlp-refinement")
+    controller_executable = shutil.which("nlp-refinement-controller")
     identity_matches = False
-    if executable is not None:
+    if executable is not None and controller_executable is not None:
         try:
             identity = bootstrap._read_runtime_identity(Path(executable))
+            controller_identity = bootstrap._read_runtime_identity(Path(controller_executable))
             identity_matches = bootstrap._identity_is_compatible(
                 identity,
                 executable=Path(executable),
+                version=CLI_VERSION,
+            ) and bootstrap._controller_identity_is_compatible(
+                controller_identity,
+                executable=Path(controller_executable),
                 version=CLI_VERSION,
             )
         except Exception:
@@ -121,7 +127,7 @@ def run(*, plugin_root: Path, apply: bool) -> dict[str, object]:
             "cli_version": CLI_VERSION,
             "plugin_version": CLI_VERSION,
             "commands": list(commands),
-            "interface_version": bootstrap.TUI_NATIVE_INTERFACE,
+            "interface_versions": [bootstrap.TUI_NATIVE_INTERFACE, bootstrap.CONTROLLER_INTERFACE],
             "completed_stages": ["commands-visible", "runtime-interface-verified"],
         }
     result = bootstrap.run(

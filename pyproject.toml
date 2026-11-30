@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nlp-refinement-cli"
-version = "0.15.0"
+version = "0.16.2"
 description = "Durable-local, review-only refinement for natural-language-programming artifacts."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,6 +13,7 @@ dependencies = []
 
 [project.scripts]
 nlp-refinement = "nlp_refinement.refine:main"
+nlp-refinement-controller = "nlp_refinement.controller_cli:main"
 
 [tool.setuptools]
 license-files = ["LICENSE", "NOTICE"]

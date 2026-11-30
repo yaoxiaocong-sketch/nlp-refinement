@@ -30,10 +30,17 @@ class RuntimeReleaseConfigTests(unittest.TestCase):
         release = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(release["version"], version)
         self.assertEqual(release["plugin"], {"name": "nlp-refinement-cli", "version": version})
-        self.assertEqual(release["schema_version"], "nlp-refinement-runtime-release/v3")
-        self.assertEqual(release["commands"], ["nlp-refinement"])
+        self.assertEqual(release["schema_version"], "nlp-refinement-runtime-release/v4")
+        self.assertEqual(release["commands"], ["nlp-refinement", "nlp-refinement-controller"])
         self.assertEqual(release["tui_native_capability"]["interface_version"], "nlp-refinement-tui-native/v1")
         self.assertIn("runtime-identity", release["tui_native_capability"]["required_subcommands"])
+        self.assertEqual(
+            release["foreground_controller_capability"],
+            {
+                "interface_version": "nlp-refinement-foreground-controller/v1",
+                "required_subcommands": ["runtime-identity", "start", "resume", "status", "probe"],
+            },
+        )
 
     def test_source_tree_keeps_only_the_current_runtime_manifest(self) -> None:
         manifests = sorted(path.name for path in (ROOT / "releases").glob("*.json"))

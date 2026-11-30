@@ -23,10 +23,11 @@ import zipfile
 PACKAGE_NAME = "nlp-refinement-cli"
 PLUGIN_NAME = "nlp-refinement-cli"
 REPOSITORY = "yaoxiaocong-sketch/nlp-refinement"
-RELEASE_SCHEMA = "nlp-refinement-runtime-release/v3"
+RELEASE_SCHEMA = "nlp-refinement-runtime-release/v4"
 BOOTSTRAP_SCHEMA = "nlp-refinement-runtime-bootstrap/v1"
 REQUIRED_COMMANDS = (
     "nlp-refinement",
+    "nlp-refinement-controller",
 )
 TUI_NATIVE_INTERFACE = "nlp-refinement-tui-native/v1"
 TUI_NATIVE_SUBCOMMANDS = (
@@ -37,6 +38,8 @@ TUI_NATIVE_SUBCOMMANDS = (
     "tui-child-dispatch-receipts", "tui-cleanup-transient-root", "tui-child-contract",
     "tui-inline-handoff", "patch-proposal",
 )
+CONTROLLER_INTERFACE = "nlp-refinement-foreground-controller/v1"
+CONTROLLER_SUBCOMMANDS = ("runtime-identity", "start", "resume", "status", "probe")
 VERSION_PATTERN = re.compile(r'^CLI_VERSION\s*=\s*"(?P<version>[^"]+)"\s*$', re.MULTILINE)
 
 
@@ -103,6 +106,10 @@ def _release_bytes(*, version: str, wheel: Path) -> bytes:
         "tui_native_capability": {
             "interface_version": TUI_NATIVE_INTERFACE,
             "required_subcommands": list(TUI_NATIVE_SUBCOMMANDS),
+        },
+        "foreground_controller_capability": {
+            "interface_version": CONTROLLER_INTERFACE,
+            "required_subcommands": list(CONTROLLER_SUBCOMMANDS),
         },
         "version": version,
         "wheel": {

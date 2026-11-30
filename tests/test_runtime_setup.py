@@ -53,6 +53,8 @@ class RuntimeSetupTests(unittest.TestCase):
             plugin_root = self.write_plugin_root(Path(directory) / "plugin")
             executable = Path(directory) / "nlp-refinement"
             executable.write_text("fixture", encoding="utf-8")
+            controller_executable = Path(directory) / "nlp-refinement-controller"
+            controller_executable.write_text("fixture", encoding="utf-8")
             identity = {
                 "schema_version": "nlp-refinement-runtime-identity/v1",
                 "distribution_name": "nlp-refinement-cli",
@@ -63,9 +65,22 @@ class RuntimeSetupTests(unittest.TestCase):
                 "no_model_call_attestation": True,
                 "no_target_write_attestation": True,
             }
+            controller_identity = {
+                "schema_version": "nlp-refinement-controller-runtime-identity/v1",
+                "distribution_name": "nlp-refinement-cli",
+                "distribution_version": CLI_VERSION,
+                "interface_version": "nlp-refinement-foreground-controller/v1",
+                "commands": ["runtime-identity", "start", "resume", "status", "probe"],
+                "executable": str(controller_executable),
+                "no_target_write_attestation": True,
+            }
             with patch.object(self.module, "_command_version", return_value=CLI_VERSION), \
-                 patch.object(self.module.shutil, "which", return_value=str(executable)), \
-                 patch.object(self.module.bootstrap, "_read_runtime_identity", return_value=identity), \
+                 patch.object(self.module.shutil, "which", side_effect=lambda command: str(
+                     executable if command == "nlp-refinement" else controller_executable
+                 )), \
+                 patch.object(self.module.bootstrap, "_read_runtime_identity", side_effect=lambda path: (
+                     identity if path.name == "nlp-refinement" else controller_identity
+                 )), \
                  patch.object(self.module.bootstrap, "run") as bootstrap_run:
                 result = self.module.run(plugin_root=plugin_root, apply=False)
 

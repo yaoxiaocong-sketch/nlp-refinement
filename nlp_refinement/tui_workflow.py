@@ -136,6 +136,57 @@ _CHILD_PROHIBITIONS = [
 ]
 
 
+def classify_child_output_failure(
+    role: str, output: object, *, stage: str,
+) -> dict[str, object]:
+    """Summarize an untrusted rejected output without retaining its content."""
+    contracts: dict[str, tuple[set[str], str, set[str]]] = {
+        "reviewer": (_REVIEW_FIELDS, "findings", _REVIEW_FINDING_FIELDS),
+        "proposer": (_DRAFT_FIELDS, "proposals", _DRAFT_PROPOSAL_FIELDS),
+        "proposal-assessor": (_ASSESSMENT_FIELDS, "assessments", _ASSESSMENT_ITEM_FIELDS),
+    }
+    if role not in contracts:
+        raise WorkflowStateError("unsupported child role")
+    if not isinstance(output, dict):
+        return _child_output_diagnostic(stage, "top-level-not-object", [], 0)
+    expected, collection_name, collection_fields = contracts[role]
+    missing = sorted(expected - set(output))
+    unexpected = len(set(output) - expected)
+    if missing or unexpected:
+        code = "field-set-mismatch" if missing and unexpected else (
+            "missing-fields" if missing else "unexpected-fields"
+        )
+        return _child_output_diagnostic(stage, code, missing, unexpected)
+    collection = output.get(collection_name)
+    if not isinstance(collection, list):
+        return _child_output_diagnostic(stage, "type-or-value-constraint", [], 0)
+    missing_paths: list[str] = []
+    unexpected_count = 0
+    for index, item in enumerate(collection):
+        if not isinstance(item, dict):
+            return _child_output_diagnostic(stage, "type-or-value-constraint", [], unexpected_count)
+        item_missing = sorted(collection_fields - set(item))
+        missing_paths.extend(f"{collection_name}[{index}].{name}" for name in item_missing)
+        unexpected_count += len(set(item) - collection_fields)
+    if missing_paths or unexpected_count:
+        code = "field-set-mismatch" if missing_paths and unexpected_count else (
+            "missing-fields" if missing_paths else "unexpected-fields"
+        )
+        return _child_output_diagnostic(stage, code, missing_paths, unexpected_count)
+    return _child_output_diagnostic(stage, "contract-rejected", [], 0)
+
+
+def _child_output_diagnostic(
+    stage: str, code: str, missing_required_fields: list[str], unexpected_field_count: int,
+) -> dict[str, object]:
+    return {
+        "stage": stage,
+        "code": code,
+        "missing_required_fields": missing_required_fields,
+        "unexpected_field_count": unexpected_field_count,
+    }
+
+
 def _is_within(candidate: Path, parent: Path) -> bool:
     try:
         candidate.relative_to(parent)
@@ -483,7 +534,12 @@ def workflow_disposition(
 
 
 def find_resumable_batches(store: StateStore, project_root: Path) -> list[str]:
-    """Return project-scoped Batches that still contain a non-terminal child run."""
+    """Return Batches with a child that can actually be dispatched again.
+
+    ``AWAITING_HUMAN`` is not a StateStore terminal state because a human may
+    later resolve a finding, but it is terminal for automatic scheduling.  A
+    new start must therefore not be blocked by a completed human handoff.
+    """
     identity, _ = project_identity(project_root, None)
     key = project_key(identity)
     batches = store.list_batches_for_project(key)
@@ -491,7 +547,12 @@ def find_resumable_batches(store: StateStore, project_root: Path) -> list[str]:
         str(batch["batch_id"])
         for batch in batches
         if any(
-            item["member_status"] == "ACTIVE" and item["state"] not in FINAL_STATES
+            item["member_status"] == "ACTIVE"
+            and workflow_disposition(
+                store.get_run(str(item["child_run_id"])),
+                store.list_findings(str(item["child_run_id"])),
+                store.list_artifacts(str(item["child_run_id"])),
+            ) in {"NEEDS_REVIEW", "NEEDS_PROPOSAL"}
             for item in batch["items"]
         )
     ]
@@ -573,6 +634,22 @@ def _batch_item_for_run(store: StateStore, project_root: Path, run_id: str) -> d
 
 
 def _read_current_artifact(project_root: Path, relative_path: str, expected_hash: str) -> tuple[Path, str]:
+    resolved, raw = _read_current_artifact_bytes(project_root, relative_path)
+    if hashlib.sha256(raw).hexdigest() != expected_hash:
+        raise SnapshotStaleError("artifact snapshot differs from the accepted run")
+    try:
+        return resolved, raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise SnapshotStaleError("artifact is no longer UTF-8") from error
+
+
+def observe_current_artifact_snapshot(project_root: Path, relative_path: str) -> str:
+    """Return the current bytes digest after the same safe path checks as a handoff."""
+    _, raw = _read_current_artifact_bytes(project_root, relative_path)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _read_current_artifact_bytes(project_root: Path, relative_path: str) -> tuple[Path, bytes]:
     relative = PurePosixPath(relative_path)
     if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
         raise WorkflowStateError("Batch member path is invalid")
@@ -586,12 +663,7 @@ def _read_current_artifact(project_root: Path, relative_path: str, expected_hash
     except ValueError as error:
         raise SnapshotStaleError("artifact no longer resolves beneath the project root") from error
     raw = resolved.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != expected_hash:
-        raise SnapshotStaleError("artifact snapshot differs from the accepted run")
-    try:
-        return resolved, raw.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise SnapshotStaleError("artifact is no longer UTF-8") from error
+    return resolved, raw
 
 
 def _validated_findings(

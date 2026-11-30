@@ -24,10 +24,11 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import zipfile
 
 
-RELEASE_SCHEMA = "nlp-refinement-runtime-release/v3"
+RELEASE_SCHEMA = "nlp-refinement-runtime-release/v4"
 PACKAGE_NAME = "nlp-refinement-cli"
 REQUIRED_COMMANDS = (
     "nlp-refinement",
+    "nlp-refinement-controller",
 )
 MAX_RELEASE_MANIFEST_BYTES = 64 * 1024
 TUI_NATIVE_INTERFACE = "nlp-refinement-tui-native/v1"
@@ -56,6 +57,8 @@ TUI_NATIVE_SUBCOMMANDS = (
     "tui-inline-handoff",
     "patch-proposal",
 )
+CONTROLLER_INTERFACE = "nlp-refinement-foreground-controller/v1"
+CONTROLLER_SUBCOMMANDS = ("runtime-identity", "start", "resume", "status", "probe")
 
 
 def _blocked(code: str, *, completed: list[str] | None = None) -> dict[str, object]:
@@ -151,11 +154,13 @@ def _release_is_compatible(release: dict[str, object], plugin: tuple[str, str]) 
     wheel = release.get("wheel")
     commands = release.get("commands")
     capability = release.get("tui_native_capability")
+    controller_capability = release.get("foreground_controller_capability")
     if (
         not isinstance(plugin_record, dict)
         or not isinstance(wheel, dict)
         or not isinstance(commands, list)
         or not isinstance(capability, dict)
+        or not isinstance(controller_capability, dict)
     ):
         return False
     expected_commands = _commands_for_release_schema(release.get("schema_version"))
@@ -176,6 +181,10 @@ def _release_is_compatible(release: dict[str, object], plugin: tuple[str, str]) 
         and capability.get("interface_version") == TUI_NATIVE_INTERFACE
         and isinstance(capability.get("required_subcommands"), list)
         and tuple(capability["required_subcommands"]) == TUI_NATIVE_SUBCOMMANDS
+        and set(controller_capability) == {"interface_version", "required_subcommands"}
+        and controller_capability.get("interface_version") == CONTROLLER_INTERFACE
+        and isinstance(controller_capability.get("required_subcommands"), list)
+        and tuple(controller_capability["required_subcommands"]) == CONTROLLER_SUBCOMMANDS
     )
 
 
@@ -211,6 +220,24 @@ def _identity_is_compatible(identity: Mapping[str, Any], *, executable: Path, ve
         and tuple(commands) == TUI_NATIVE_SUBCOMMANDS
         and reported_executable == executable.resolve()
         and identity.get("no_model_call_attestation") is True
+        and identity.get("no_target_write_attestation") is True
+    )
+
+
+def _controller_identity_is_compatible(identity: Mapping[str, Any], *, executable: Path, version: str) -> bool:
+    try:
+        reported_executable = Path(str(identity["executable"])).resolve(strict=True)
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+    commands = identity.get("commands")
+    return (
+        identity.get("schema_version") == "nlp-refinement-controller-runtime-identity/v1"
+        and identity.get("distribution_name") == PACKAGE_NAME
+        and identity.get("distribution_version") == version
+        and identity.get("interface_version") == CONTROLLER_INTERFACE
+        and isinstance(commands, list)
+        and tuple(commands) == CONTROLLER_SUBCOMMANDS
+        and reported_executable == executable.resolve()
         and identity.get("no_target_write_attestation") is True
     )
 
@@ -329,14 +356,21 @@ def run(
             "next_action": "The verified user-site CLI is not the command currently selected by PATH. Update PATH or start a new terminal/session, then verify again.",
         }
     cli_path = expected_dir / "nlp-refinement"
+    controller_path = expected_dir / "nlp-refinement-controller"
     try:
         identity = read_runtime_identity(cli_path)
+        controller_identity = read_runtime_identity(controller_path)
     except Exception:
         return _blocked(
             "CLI_INTERFACE_MISMATCH",
             completed=["release-manifest-verified", "wheel-verified", "pip-installed", "commands-visible"],
         )
-    if not _identity_is_compatible(identity, executable=cli_path, version=version):
+    if not (
+        _identity_is_compatible(identity, executable=cli_path, version=version)
+        and _controller_identity_is_compatible(
+            controller_identity, executable=controller_path, version=version,
+        )
+    ):
         return _blocked(
             "CLI_INTERFACE_MISMATCH",
             completed=["release-manifest-verified", "wheel-verified", "pip-installed", "commands-visible"],
@@ -346,7 +380,7 @@ def run(
         "cli_version": version,
         "plugin_version": plugin[1],
         "commands": list(release_commands),
-        "interface_version": TUI_NATIVE_INTERFACE,
+        "interface_versions": [TUI_NATIVE_INTERFACE, CONTROLLER_INTERFACE],
         "completed_stages": ["release-manifest-verified", "wheel-verified", "pip-installed", "commands-visible", "runtime-interface-verified"],
     }
 

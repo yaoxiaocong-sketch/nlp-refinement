@@ -1,5 +1,11 @@
 # TUI-native review → proposal decision
 
+> **Historical decision.** This document describes the released TUI-root
+> architecture. The approved successor is
+> [Host-owned foreground controller](HOST_OWNED_CONTROLLER_DECISION.md).
+> It remains here only to explain historical receipts and must not be used as
+> the current implementation or release specification.
+
 ## Status
 
 The original selection design was implemented and released in `v0.12.2`. The manual TUI acceptance and

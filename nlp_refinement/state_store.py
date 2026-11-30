@@ -114,6 +114,18 @@ TUI_CHILD_DISPATCH_FAILURE_FIELDS = {
 TUI_CHILD_DISPATCH_FAILURE_REASONS = {"host-rejected", "host-unavailable", "permission-denied"}
 TUI_CHILD_OUTPUT_FAILURE_FIELDS = {"receipt_schema", "role", "output_sha256", "reason_code"}
 TUI_CHILD_OUTPUT_FAILURE_REASONS = {"schema-invalid", "snapshot-mismatch", "ledger-rejected"}
+TUI_CHILD_OUTPUT_DIAGNOSTIC_FIELDS = {
+    "receipt_schema", "role", "output_sha256", "stage", "code",
+    "missing_required_fields", "unexpected_field_count",
+}
+TUI_CHILD_OUTPUT_DIAGNOSTIC_STAGES = {
+    "json-decode", "top-level", "review-contract", "proposal-draft-contract",
+    "assessment-contract", "final-proposal-ingest",
+}
+TUI_CHILD_OUTPUT_DIAGNOSTIC_CODES = {
+    "invalid-json", "top-level-not-object", "missing-fields", "unexpected-fields",
+    "field-set-mismatch", "type-or-value-constraint", "contract-rejected",
+}
 
 
 def validate_finding_classification(subject_kind: str, evidence_plane: str, category: str) -> None:
@@ -1093,6 +1105,58 @@ class StateStore:
             self._record_event(connection, run_id, updated["revision"], "state-transition", {"state": next_state, "outcome": next_outcome}, now)
         return updated
 
+    def mark_snapshot_stale(
+        self,
+        run_id: str,
+        expected_revision: int,
+        lease_token: str,
+        observed_snapshot_hash: str,
+        now: int,
+    ) -> dict[str, Any]:
+        """Atomically stop a non-terminal run whose artifact bytes changed."""
+        with self._transaction() as connection:
+            run = self._require_run(connection, run_id)
+            self._require_lease(connection, run_id, lease_token, now)
+            self._require_revision(run, expected_revision)
+            if run["state"] in FINAL_STATES:
+                raise InvalidTransition(f"final run state cannot transition: {run['state']}")
+            if observed_snapshot_hash == run["current_snapshot_hash"]:
+                raise ValueError("snapshot is not stale")
+            run["state"] = "SNAPSHOT_STALE"
+            run["outcome"] = "SNAPSHOT_STALE"
+            run["current_snapshot_hash"] = observed_snapshot_hash
+            updated = self._write_run(connection, run, now)
+            self._record_event(
+                connection,
+                run_id,
+                updated["revision"],
+                "snapshot-stale",
+                {"observed_snapshot_hash": observed_snapshot_hash},
+                now,
+            )
+        return updated
+
+    def block_for_controller_preflight(
+        self, run_id: str, expected_revision: int, lease_token: str, reason_code: str, now: int,
+    ) -> dict[str, Any]:
+        """Stop before dispatch when the controller cannot safely read an artifact."""
+        if reason_code not in {"artifact-unavailable"}:
+            raise ValueError("controller preflight reason is invalid")
+        with self._transaction() as connection:
+            run = self._require_run(connection, run_id)
+            self._require_lease(connection, run_id, lease_token, now)
+            self._require_revision(run, expected_revision)
+            if run["state"] in FINAL_STATES:
+                raise InvalidTransition(f"final run state cannot transition: {run['state']}")
+            run["state"] = "BLOCKED"
+            run["outcome"] = "BLOCKED"
+            updated = self._write_run(connection, run, now)
+            self._record_event(
+                connection, run_id, updated["revision"], "controller-preflight-failure",
+                {"reason_code": reason_code}, now,
+            )
+        return updated
+
     def list_events(self, run_id: str) -> list[dict[str, Any]]:
         with self._connection() as connection:
             rows = connection.execute("SELECT * FROM events WHERE run_id = ? ORDER BY sequence", (run_id,)).fetchall()
@@ -1148,10 +1212,14 @@ class StateStore:
         return {"failure": normalized, "run": updated}
 
     def record_tui_child_output_failure(
-        self, run_id: str, failure: dict[str, Any], now: int,
+        self, run_id: str, failure: dict[str, Any], now: int, diagnostic: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Persist a bounded rejected-child-output receipt and block the run."""
         normalized = self._validate_tui_child_output_failure(failure)
+        normalized_diagnostic = (
+            self._validate_tui_child_output_diagnostic(diagnostic)
+            if diagnostic is not None else None
+        )
         with self._transaction() as connection:
             run = self._require_run(connection, run_id)
             if run["state"] in FINAL_STATES:
@@ -1162,7 +1230,12 @@ class StateStore:
             self._record_event(
                 connection, run_id, updated["revision"], "tui-child-output-failure", normalized, now,
             )
-        return {"failure": normalized, "run": updated}
+            if normalized_diagnostic is not None:
+                self._record_event(
+                    connection, run_id, updated["revision"], "tui-child-output-diagnostic",
+                    normalized_diagnostic, now,
+                )
+        return {"failure": normalized, "diagnostic": normalized_diagnostic, "run": updated}
 
     def list_findings(self, run_id: str) -> list[dict[str, Any]]:
         with self._connection() as connection:
@@ -1515,6 +1588,31 @@ class StateStore:
         if failure["reason_code"] not in TUI_CHILD_OUTPUT_FAILURE_REASONS:
             raise ValueError("tui child output failure reason_code is invalid")
         return dict(failure)
+
+    @staticmethod
+    def _validate_tui_child_output_diagnostic(diagnostic: dict[str, Any]) -> dict[str, Any]:
+        if set(diagnostic) != TUI_CHILD_OUTPUT_DIAGNOSTIC_FIELDS:
+            raise ValueError("tui child output diagnostic has unexpected fields")
+        if diagnostic["receipt_schema"] != "tui-child-output-diagnostic/v1":
+            raise ValueError("tui child output diagnostic schema is invalid")
+        if diagnostic["role"] not in TUI_CHILD_ROLES:
+            raise ValueError("tui child output diagnostic role is invalid")
+        if re.fullmatch(r"[a-f0-9]{64}", str(diagnostic["output_sha256"])) is None:
+            raise ValueError("tui child output diagnostic output_sha256 is invalid")
+        if diagnostic["stage"] not in TUI_CHILD_OUTPUT_DIAGNOSTIC_STAGES:
+            raise ValueError("tui child output diagnostic stage is invalid")
+        if diagnostic["code"] not in TUI_CHILD_OUTPUT_DIAGNOSTIC_CODES:
+            raise ValueError("tui child output diagnostic code is invalid")
+        missing = diagnostic["missing_required_fields"]
+        if not isinstance(missing, list) or any(
+            not isinstance(item, str) or re.fullmatch(r"[a-z][a-z0-9_]*(?:\[\d+\])?(?:\.[a-z][a-z0-9_]*)?", item) is None
+            for item in missing
+        ):
+            raise ValueError("tui child output diagnostic missing_required_fields is invalid")
+        unexpected = diagnostic["unexpected_field_count"]
+        if not isinstance(unexpected, int) or isinstance(unexpected, bool) or unexpected < 0:
+            raise ValueError("tui child output diagnostic unexpected_field_count is invalid")
+        return dict(diagnostic)
 
     @staticmethod
     def _require_artifact_refs(connection: sqlite3.Connection, run_id: str, refs: list[str]) -> None:

@@ -6,20 +6,21 @@ from pathlib import Path
 import tomllib
 import unittest
 
+from nlp_refinement.controller_cli import build_parser as build_controller_parser
 from nlp_refinement.refine import build_parser, main
 from nlp_refinement.version import CLI_VERSION
 
 
 ROOT = Path(__file__).resolve().parents[1]
 class CliDistributionTests(unittest.TestCase):
-    def test_the_only_public_command_reports_the_distribution_version(self) -> None:
+    def test_protocol_cli_reports_the_distribution_version(self) -> None:
         output = io.StringIO()
         with redirect_stdout(output), self.assertRaises(SystemExit) as exited:
             main(["--version"])
         self.assertEqual(exited.exception.code, 0)
         self.assertEqual(output.getvalue(), f"{CLI_VERSION}\n")
 
-    def test_distribution_declares_only_the_tui_native_cli(self) -> None:
+    def test_distribution_declares_protocol_and_foreground_controller_commands(self) -> None:
         with (ROOT / "pyproject.toml").open("rb") as handle:
             package = tomllib.load(handle)
         project = package["project"]
@@ -27,9 +28,13 @@ class CliDistributionTests(unittest.TestCase):
         self.assertEqual(project["name"], "nlp-refinement-cli")
         self.assertEqual(project["version"], CLI_VERSION)
         self.assertEqual(package["build-system"]["requires"], ["setuptools", "wheel"])
-        self.assertEqual(project["scripts"], {"nlp-refinement": "nlp_refinement.refine:main"})
+        self.assertEqual(project["scripts"], {
+            "nlp-refinement": "nlp_refinement.refine:main",
+            "nlp-refinement-controller": "nlp_refinement.controller_cli:main",
+        })
         self.assertEqual(project["requires-python"], ">=3.11")
         self.assertEqual(build_parser().prog, "nlp-refinement")
+        self.assertEqual(build_controller_parser().prog, "nlp-refinement-controller")
 
     def test_distribution_keeps_only_protocol_resources_used_by_the_tui_workflow(self) -> None:
         with (ROOT / "pyproject.toml").open("rb") as handle:

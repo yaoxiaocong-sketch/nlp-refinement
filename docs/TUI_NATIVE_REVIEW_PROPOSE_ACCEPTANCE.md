@@ -1,5 +1,10 @@
 # TUI-native review → proposal acceptance
 
+> **Historical acceptance record.** These receipts validate the former
+> TUI-root workflow, not the foreground-controller feature branch. The current
+> release-candidate gates are defined in
+> [HOST_OWNED_CONTROLLER_DECISION.md](HOST_OWNED_CONTROLLER_DECISION.md).
+
 > Historical-interface notice: the manual M01/M02/M03 selection receipts below
 > document the pre-policy-selection interface. Current `start` behavior is
 > policy-driven AUTO batching with factual RESTRICTED notices. These runtime

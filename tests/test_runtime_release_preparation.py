@@ -94,10 +94,14 @@ class RuntimeReleasePreparationTests(unittest.TestCase):
             self.assertEqual(result["status"], "PREPARED")
             self.assertEqual(manifest["wheel"]["sha256"], hashlib.sha256(wheel.read_bytes()).hexdigest())
             self.assertEqual(manifest["wheel"]["size_bytes"], len(wheel.read_bytes()))
-            self.assertEqual(manifest["schema_version"], "nlp-refinement-runtime-release/v3")
+            self.assertEqual(manifest["schema_version"], "nlp-refinement-runtime-release/v4")
             self.assertEqual(manifest["tui_native_capability"], {
                 "interface_version": "nlp-refinement-tui-native/v1",
                 "required_subcommands": list(self.prepare.TUI_NATIVE_SUBCOMMANDS),
+            })
+            self.assertEqual(manifest["foreground_controller_capability"], {
+                "interface_version": "nlp-refinement-foreground-controller/v1",
+                "required_subcommands": list(self.prepare.CONTROLLER_SUBCOMMANDS),
             })
             self.assertEqual(config["plugin_version"], "1.2.3")
             self.assertEqual(config["release_manifest"]["sha256"], hashlib.sha256(manifest_path.read_bytes()).hexdigest())
@@ -168,7 +172,7 @@ class RuntimeReleasePreparationTests(unittest.TestCase):
             version = "1.2.3"
             payload = wheel_bytes(version)
             release = {
-                "schema_version": "nlp-refinement-runtime-release/v3",
+                "schema_version": "nlp-refinement-runtime-release/v4",
                 "package_name": "nlp-refinement-cli",
                 "version": version,
                 "requires_python": ">=3.11",
@@ -178,10 +182,14 @@ class RuntimeReleasePreparationTests(unittest.TestCase):
                     "sha256": hashlib.sha256(payload).hexdigest(),
                     "size_bytes": len(payload),
                 },
-                "commands": ["nlp-refinement"],
+                "commands": ["nlp-refinement", "nlp-refinement-controller"],
                 "tui_native_capability": {
                     "interface_version": "nlp-refinement-tui-native/v1",
                     "required_subcommands": list(self.prepare.TUI_NATIVE_SUBCOMMANDS),
+                },
+                "foreground_controller_capability": {
+                    "interface_version": "nlp-refinement-foreground-controller/v1",
+                    "required_subcommands": list(self.prepare.CONTROLLER_SUBCOMMANDS),
                 },
             }
             release_bytes = json.dumps(release, sort_keys=True).encode("utf-8")
@@ -219,7 +227,7 @@ class RuntimeReleasePreparationTests(unittest.TestCase):
             version = "1.2.3"
             payload = wheel_bytes(version)
             release = {
-                "schema_version": "nlp-refinement-runtime-release/v3",
+                "schema_version": "nlp-refinement-runtime-release/v4",
                 "package_name": "nlp-refinement-cli",
                 "version": version,
                 "requires_python": ">=3.11",
@@ -229,10 +237,14 @@ class RuntimeReleasePreparationTests(unittest.TestCase):
                     "sha256": "0" * 64,
                     "size_bytes": len(payload),
                 },
-                "commands": ["nlp-refinement"],
+                "commands": ["nlp-refinement", "nlp-refinement-controller"],
                 "tui_native_capability": {
                     "interface_version": "nlp-refinement-tui-native/v1",
                     "required_subcommands": list(self.prepare.TUI_NATIVE_SUBCOMMANDS),
+                },
+                "foreground_controller_capability": {
+                    "interface_version": "nlp-refinement-foreground-controller/v1",
+                    "required_subcommands": list(self.prepare.CONTROLLER_SUBCOMMANDS),
                 },
             }
             release_bytes = json.dumps(release, sort_keys=True).encode("utf-8")

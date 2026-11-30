@@ -177,13 +177,14 @@ class DevelopmentRuntimeTests(unittest.TestCase):
         self.assertIn("requires the nlp-refinement console script", stderr.getvalue())
         self.assertFalse((state_root / "state.db").exists())
 
-    def test_tui_skill_requires_an_explicit_development_descriptor_argument(self) -> None:
+    def test_plugin_skill_delegates_execution_to_the_installed_controller(self) -> None:
         skill = (Path(__file__).resolve().parents[1] / ".agents/skills/nlp-review-propose/SKILL.md").read_text(
             encoding="utf-8"
         )
 
-        self.assertIn("--development-runtime-descriptor /absolute/path", skill)
-        self.assertIn("`start` or `resume` request", skill)
+        self.assertIn("nlp-refinement-controller start", skill)
+        self.assertIn("nlp-refinement-controller resume", skill)
+        self.assertIn("does **not** create child threads", skill)
         self.assertNotIn("NLP_REFINEMENT_DEVELOPMENT_RUNTIME_DESCRIPTOR", skill)
 
 

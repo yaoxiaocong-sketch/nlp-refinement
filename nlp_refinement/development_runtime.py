@@ -15,31 +15,20 @@ from typing import Any, Mapping
 from nlp_refinement.version import CLI_VERSION
 
 
-TUI_NATIVE_INTERFACE = "nlp-refinement-tui-native/v1"
+TUI_NATIVE_INTERFACE = "nlp-refinement-batch-protocol/v1"
 TUI_NATIVE_REQUIRED_COMMANDS = (
     "runtime-identity",
+    "runtime-resolve",
     "scan",
     "policy-observe",
     "capability-review",
     "batch-create",
-    "tui-resume-locators",
+    "batch-status",
+    "batch-events",
+    "status",
     "resume",
-    "tui-resume-candidates",
-    "tui-workflow-disposition",
-    "tui-review-handoff",
-    "tui-proposal-handoff",
-    "tui-proposal-draft-handoff",
-    "tui-compose-assessed-proposal",
-    "tui-create-transient-root",
-    "tui-record-review",
-    "tui-record-generated-dispatch-receipt",
-    "tui-record-child-dispatch-failure",
-    "tui-record-child-output-failure",
-    "tui-child-dispatch-receipts",
-    "tui-cleanup-transient-root",
-    "tui-child-contract",
-    "tui-inline-handoff",
-    "patch-proposal",
+    "retention-preview",
+    "retention-sweep",
 )
 _DESCRIPTOR_SCHEMA = "nlp-refinement-development-runtime/v1"
 _IDENTITY_SCHEMA = "nlp-refinement-runtime-identity/v1"

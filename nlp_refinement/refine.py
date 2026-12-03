@@ -23,8 +23,6 @@ from nlp_refinement.development_runtime import (
     resolve_development_runtime,
     runtime_identity as development_runtime_identity,
 )
-from nlp_refinement.patch_proposal_adapter import ingest_patch_proposal, load_patch_proposal
-from nlp_refinement.review_adapter import ingest_review, load_review_result
 from nlp_refinement.sensitive_data import likely_secret_kind
 from nlp_refinement.state_store import LEDGER_SCHEMA_VERSION, FINAL_STATES, StateStore, StateStoreError
 from nlp_refinement.version import CLI_VERSION
@@ -36,8 +34,8 @@ PROJECT_KEY_DOMAIN = "nlp-refinement/project-key/v4\\0"
 
 
 def default_state_root() -> Path:
-    configured = os.environ.get("NLP_REFINEMENT_STATE_ROOT")
-    return Path(configured).expanduser() if configured else Path("~/.codex/refinement-loop").expanduser()
+    configured = os.environ.get("NLP_REFINEMENT_CONTROLLER_STATE_ROOT") or os.environ.get("NLP_REFINEMENT_STATE_ROOT")
+    return Path(configured).expanduser() if configured else Path("~/.codex/nlp-refinement-batch-exec").expanduser()
 
 
 def project_identity(project_dir: Path, explicit_project_id: str | None) -> tuple[str, str]:
@@ -147,129 +145,6 @@ def build_parser() -> argparse.ArgumentParser:
     batch_status.add_argument("--batch-id", required=True)
     batch_events = subcommands.add_parser("batch-events", help="read one batch's content-free audit events")
     batch_events.add_argument("--batch-id", required=True)
-    tui_batches = subcommands.add_parser(
-        "tui-resume-candidates",
-        help="read project-scoped resumable Batches for the native TUI workflow",
-    )
-    tui_batches.add_argument("root", type=Path)
-    tui_locators = subcommands.add_parser(
-        "tui-resume-locators",
-        help="read ledger-derived target roots for resumable native TUI Batches",
-    )
-    tui_disposition = subcommands.add_parser(
-        "tui-workflow-disposition",
-        help="derive the native TUI workflow disposition for one current-project run",
-    )
-    tui_disposition.add_argument("root", type=Path)
-    tui_disposition.add_argument("--run-id", required=True)
-    tui_handoff = subcommands.add_parser(
-        "tui-proposal-handoff",
-        help="build a snapshot-bound proposer handoff from accepted ledger facts",
-    )
-    tui_handoff.add_argument("root", type=Path)
-    tui_handoff.add_argument("--run-id", required=True)
-    tui_review_handoff = subcommands.add_parser(
-        "tui-review-handoff",
-        help="build a snapshot-bound reviewer handoff from one ready ledger run",
-    )
-    tui_review_handoff.add_argument("root", type=Path)
-    tui_review_handoff.add_argument("--run-id", required=True)
-    tui_transient = subcommands.add_parser(
-        "tui-create-transient-root",
-        help="create one private run-scoped system-temporary directory for TUI child JSON",
-    )
-    tui_transient.add_argument("root", type=Path)
-    tui_transient.add_argument("--run-id", required=True)
-    tui_cleanup = subcommands.add_parser(
-        "tui-cleanup-transient-root",
-        help="remove one verified private run-scoped system-temporary directory",
-    )
-    tui_cleanup.add_argument("root", type=Path)
-    tui_cleanup.add_argument("--run-id", required=True)
-    tui_cleanup.add_argument("--transient-root", type=Path, required=True)
-    tui_review_record = subcommands.add_parser(
-        "tui-record-review",
-        help="record one reviewer result only from a private TUI transient directory",
-    )
-    tui_review_record.add_argument("root", type=Path)
-    tui_review_record.add_argument("--run-id", required=True)
-    tui_review_record.add_argument("--review-result-file", type=Path, required=True)
-    tui_review_record.add_argument("--transient-root", type=Path, required=True)
-    tui_review_record.add_argument("--observed-snapshot-hash", required=True)
-    tui_review_record.add_argument(
-        "--redaction-status", choices=("caller-attested-redacted",), required=True,
-    )
-    tui_generated_receipt = subcommands.add_parser(
-        "tui-record-generated-dispatch-receipt",
-        help="verify one exact submitted inline prompt and persist its generated dispatch receipt",
-    )
-    tui_generated_receipt.add_argument("root", type=Path)
-    tui_generated_receipt.add_argument("--run-id", required=True)
-    tui_generated_receipt.add_argument(
-        "--role", choices=("reviewer", "proposer", "proposal-assessor"), required=True,
-    )
-    tui_generated_receipt.add_argument("--child-thread-id", required=True)
-    tui_generated_receipt.add_argument("--submitted-prompt-file", type=Path, required=True)
-    tui_generated_receipt.add_argument("--transient-root", type=Path, required=True)
-    tui_generated_receipt.add_argument("--proposal-draft-file", type=Path)
-    tui_dispatch_failure = subcommands.add_parser(
-        "tui-record-child-dispatch-failure",
-        help="persist one bounded native-child creation failure and block the run",
-    )
-    tui_dispatch_failure.add_argument("root", type=Path)
-    tui_dispatch_failure.add_argument("--run-id", required=True)
-    tui_dispatch_failure.add_argument("--failure-file", type=Path, required=True)
-    tui_dispatch_failure.add_argument("--transient-root", type=Path, required=True)
-    tui_output_failure = subcommands.add_parser(
-        "tui-record-child-output-failure",
-        help="persist one bounded rejected-child-output receipt and block the run",
-    )
-    tui_output_failure.add_argument("root", type=Path)
-    tui_output_failure.add_argument("--run-id", required=True)
-    tui_output_failure.add_argument("--failure-file", type=Path, required=True)
-    tui_output_failure.add_argument("--transient-root", type=Path, required=True)
-    tui_receipts = subcommands.add_parser(
-        "tui-child-dispatch-receipts",
-        help="read content-free persisted native-child dispatch receipts for one run",
-    )
-    tui_receipts.add_argument("root", type=Path)
-    tui_receipts.add_argument("--run-id", required=True)
-    tui_draft = subcommands.add_parser(
-        "tui-proposal-draft-handoff",
-        help="validate one untrusted proposer draft and build the assessor handoff without writing state",
-    )
-    tui_draft.add_argument("root", type=Path)
-    tui_draft.add_argument("--run-id", required=True)
-    tui_draft.add_argument("--proposal-draft-file", type=Path, required=True)
-    tui_draft.add_argument("--transient-root", type=Path)
-    tui_compose = subcommands.add_parser(
-        "tui-compose-assessed-proposal",
-        help="validate one draft and independent assessment, then render an unpersisted v6 proposal",
-    )
-    tui_compose.add_argument("root", type=Path)
-    tui_compose.add_argument("--run-id", required=True)
-    tui_compose.add_argument("--proposal-draft-file", type=Path, required=True)
-    tui_compose.add_argument("--proposal-assessment-file", type=Path, required=True)
-    tui_compose.add_argument("--transient-root", type=Path, required=True)
-    tui_contract = subcommands.add_parser(
-        "tui-child-contract",
-        help="render one versioned output contract for a generic native TUI child without creating state",
-    )
-    tui_contract.add_argument(
-        "--role", choices=("reviewer", "proposer", "proposal-assessor"), required=True,
-    )
-    tui_inline_handoff = subcommands.add_parser(
-        "tui-inline-handoff",
-        help="render one complete root-verified native-child input without creating a child",
-    )
-    tui_inline_handoff.add_argument("root", type=Path)
-    tui_inline_handoff.add_argument("--run-id", required=True)
-    tui_inline_handoff.add_argument(
-        "--role", choices=("reviewer", "proposer", "proposal-assessor"), required=True,
-    )
-    tui_inline_handoff.add_argument("--proposal-draft-file", type=Path)
-    tui_inline_handoff.add_argument("--transient-root", type=Path)
-
     status = subcommands.add_parser("status", help="read a run without changing it")
     status.add_argument("--run-id", required=True)
 
@@ -282,27 +157,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicitly return a BLOCKED run to READY after its snapshot check",
     )
 
-    review = subcommands.add_parser("review", help="ingest an external structured review result")
-    review.add_argument("--run-id", required=True)
-    review.add_argument("--review-result-file", type=Path, required=True)
-    review.add_argument("--observed-snapshot-hash", required=True)
-    review.add_argument(
-        "--redaction-status",
-        choices=("caller-attested-redacted",),
-        required=True,
-        help="caller attests that this content is already redacted; this is not an automatic safety proof",
-    )
-
-    proposal = subcommands.add_parser("patch-proposal", help="record a human-only patch proposal without applying it")
-    proposal.add_argument("--run-id", required=True)
-    proposal.add_argument("--patch-proposal-file", type=Path, required=True)
-    proposal.add_argument("--observed-snapshot-hash", required=True)
-    proposal.add_argument(
-        "--redaction-status",
-        choices=("caller-attested-redacted",),
-        required=True,
-        help="caller attests that this content is already redacted; this is not an automatic safety proof",
-    )
     retention_preview = subcommands.add_parser("retention-preview", help="show a content-free retention plan without changing the ledger")
     retention_preview.add_argument("--now", type=int, help=argparse.SUPPRESS)
     retention_sweep = subcommands.add_parser("retention-sweep", help="apply one exact, previously previewed retention plan")
@@ -496,357 +350,6 @@ def batch_events(args: argparse.Namespace, store: StateStore) -> int:
     return 0
 
 
-def tui_resume_candidates(args: argparse.Namespace, store: StateStore) -> int:
-    from nlp_refinement.tui_workflow import find_resumable_batches
-
-    batch_ids = find_resumable_batches(store, args.root)
-    output(
-        {
-            "command": "tui-resume-candidates",
-            "batches": [store.get_batch(batch_id) for batch_id in batch_ids],
-            "no_model_call_attestation": True,
-            "no_target_write_attestation": True,
-        }
-    )
-    return 0
-
-
-def tui_resume_locators(store: StateStore) -> int:
-    from nlp_refinement.tui_workflow import find_resumable_locators
-
-    output(
-        {
-            "command": "tui-resume-locators",
-            **find_resumable_locators(store),
-            "no_model_call_attestation": True,
-            "no_target_write_attestation": True,
-        }
-    )
-    return 0
-
-
-def tui_workflow_disposition(args: argparse.Namespace, store: StateStore) -> int:
-    from nlp_refinement.tui_workflow import _batch_item_for_run, workflow_disposition
-
-    run = store.get_run(args.run_id)
-    _batch_item_for_run(store, args.root, args.run_id)
-    output(
-        {
-            "command": "tui-workflow-disposition",
-            "run_id": args.run_id,
-            "disposition": workflow_disposition(
-                run, store.list_findings(args.run_id), store.list_artifacts(args.run_id)
-            ),
-            "no_model_call_attestation": True,
-            "no_target_write_attestation": True,
-        }
-    )
-    return 0
-
-
-def tui_proposal_handoff(args: argparse.Namespace, store: StateStore) -> int:
-    from nlp_refinement.tui_workflow import build_proposal_handoff
-
-    output(
-        {
-            "command": "tui-proposal-handoff",
-            "proposal_handoff": build_proposal_handoff(store, args.root, args.run_id),
-            "no_model_call_attestation": True,
-            "no_target_write_attestation": True,
-        }
-    )
-    return 0
-
-
-def tui_review_handoff(args: argparse.Namespace, store: StateStore) -> int:
-    from nlp_refinement.tui_workflow import build_reviewer_handoff
-
-    output(
-        {
-            "command": "tui-review-handoff",
-            "review_handoff": build_reviewer_handoff(store, args.root, args.run_id),
-            "no_model_call_attestation": True,
-            "no_target_write_attestation": True,
-        }
-    )
-    return 0
-
-
-def _verify_tui_project_run(args: argparse.Namespace, store: StateStore) -> None:
-    from nlp_refinement.tui_workflow import _batch_item_for_run
-
-    store.get_run(args.run_id)
-    _batch_item_for_run(store, args.root, args.run_id)
-
-
-def tui_create_transient_root(args: argparse.Namespace, store: StateStore) -> int:
-    from nlp_refinement.tui_workflow import create_tui_transient_root
-
-    _verify_tui_project_run(args, store)
-    transient_root = create_tui_transient_root(args.root, args.run_id)
-    output(
-        {
-            "command": "tui-create-transient-root",
-            "transient_root": str(transient_root),
-            "run_id": args.run_id,
-            "no_model_call_attestation": True,
-            "no_target_write_attestation": True,
-        }
-    )
-    return 0
-
-
-def tui_cleanup_transient_root(args: argparse.Namespace, store: StateStore) -> int:
-    from nlp_refinement.tui_workflow import cleanup_tui_transient_root
-
-    _verify_tui_project_run(args, store)
-    cleanup_tui_transient_root(
-        project_root=args.root, transient_root=args.transient_root, run_id=args.run_id,
-    )
-    output(
-        {
-            "command": "tui-cleanup-transient-root",
-            "run_id": args.run_id,
-            "transient_root_removed": True,
-            "no_model_call_attestation": True,
-            "no_target_write_attestation": True,
-        }
-    )
-    return 0
-
-
-def tui_record_review(args: argparse.Namespace, store: StateStore) -> int:
-    from nlp_refinement.tui_workflow import validate_tui_transient_file
-
-    _verify_tui_project_run(args, store)
-    validated = validate_tui_transient_file(
-        project_root=args.root,
-        transient_root=args.transient_root,
-        candidate=args.review_result_file,
-        run_id=args.run_id,
-        kind="review result",
-    )
-    args.review_result_file = validated
-    return review(args, store)
-
-
-def tui_record_generated_dispatch_receipt(args: argparse.Namespace, store: StateStore) -> int:
-    """Persist a receipt only when root's submitted text equals the generated packet."""
-    from nlp_refinement.tui_workflow import build_child_dispatch_receipt, validate_tui_transient_file
-
-    _verify_tui_project_run(args, store)
-    prompt_path = validate_tui_transient_file(
-        project_root=args.root,
-        transient_root=args.transient_root,
-        candidate=args.submitted_prompt_file,
-        run_id=args.run_id,
-        kind="submitted child prompt",
-    )
-    try:
-        submitted_prompt = prompt_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as error:
-        raise ValueError("submitted child prompt must be readable UTF-8 text") from error
-    inline_handoff = _build_tui_inline_handoff(args, store)
-    receipt = build_child_dispatch_receipt(
-        inline_handoff,
-        submitted_prompt=submitted_prompt,
-        child_thread_id=args.child_thread_id,
-    )
-    persisted = store.record_tui_child_dispatch_receipt(args.run_id, receipt, now_epoch())
-    output(
-        {
-            "command": "tui-record-generated-dispatch-receipt",
-            "run_id": args.run_id,
-            "receipt": persisted,
-            "no_model_call_attestation": True,
-            "no_target_write_attestation": True,
-        }
-    )
-    return 0
-
-
-def tui_record_child_dispatch_failure(args: argparse.Namespace, store: StateStore) -> int:
-    from nlp_refinement.tui_workflow import validate_tui_transient_file
-
-    _verify_tui_project_run(args, store)
-    failure_path = validate_tui_transient_file(
-        project_root=args.root,
-        transient_root=args.transient_root,
-        candidate=args.failure_file,
-        run_id=args.run_id,
-        kind="child dispatch failure",
-    )
-    failure = _load_tui_json(failure_path, kind="child dispatch failure")
-    recorded = store.record_tui_child_dispatch_failure(args.run_id, failure, now_epoch())
-    public = public_status(recorded["run"], len(store.list_events(args.run_id)))
-    public.update(
-        {
-            "command": "tui-record-child-dispatch-failure",
-            "failure": recorded["failure"],
-            "no_model_call_attestation": True,
-            "no_target_write_attestation": True,
-        }
-    )
-    output(public)
-    return 0
-
-
-def tui_record_child_output_failure(args: argparse.Namespace, store: StateStore) -> int:
-    from nlp_refinement.tui_workflow import validate_tui_transient_file
-
-    _verify_tui_project_run(args, store)
-    failure_path = validate_tui_transient_file(
-        project_root=args.root, transient_root=args.transient_root,
-        candidate=args.failure_file, run_id=args.run_id, kind="child output failure",
-    )
-    failure = _load_tui_json(failure_path, kind="child output failure")
-    recorded = store.record_tui_child_output_failure(args.run_id, failure, now_epoch())
-    public = public_status(recorded["run"], len(store.list_events(args.run_id)))
-    public.update({
-        "command": "tui-record-child-output-failure", "failure": recorded["failure"],
-        "no_model_call_attestation": True, "no_target_write_attestation": True,
-    })
-    output(public)
-    return 0
-
-
-def tui_child_dispatch_receipts(args: argparse.Namespace, store: StateStore) -> int:
-    _verify_tui_project_run(args, store)
-    output(
-        {
-            "command": "tui-child-dispatch-receipts",
-            "run_id": args.run_id,
-            "receipts": store.list_tui_child_dispatch_receipts(args.run_id),
-            "no_model_call_attestation": True,
-            "no_target_write_attestation": True,
-        }
-    )
-    return 0
-
-
-def tui_child_contract(args: argparse.Namespace) -> int:
-    from nlp_refinement.tui_workflow import build_child_contract
-
-    output(
-        {
-            "command": "tui-child-contract",
-            "child_contract": build_child_contract(args.role),
-            "no_model_call_attestation": True,
-            "no_target_write_attestation": True,
-        }
-    )
-    return 0
-
-
-def tui_inline_handoff(args: argparse.Namespace, store: StateStore) -> int:
-    output(
-        {
-            "command": "tui-inline-handoff",
-            "inline_child_handoff": _build_tui_inline_handoff(args, store),
-            "no_model_call_attestation": True,
-            "no_target_write_attestation": True,
-        }
-    )
-    return 0
-
-
-def _build_tui_inline_handoff(args: argparse.Namespace, store: StateStore) -> dict[str, Any]:
-    from nlp_refinement.tui_workflow import (
-        build_inline_child_handoff,
-        build_proposal_assessment_handoff,
-        build_proposal_handoff,
-        build_reviewer_handoff,
-        validate_tui_transient_file,
-    )
-
-    transient_root = args.transient_root
-    proposal_draft = None
-    if args.role == "proposal-assessor":
-        if args.proposal_draft_file is None:
-            raise ValueError("proposal assessor inline handoff requires --proposal-draft-file")
-        transient_root = args.transient_root or args.proposal_draft_file.parent
-        draft_path = validate_tui_transient_file(
-            project_root=args.root,
-            transient_root=transient_root,
-            candidate=args.proposal_draft_file,
-            run_id=args.run_id,
-            kind="proposal draft",
-        )
-        proposal_draft = _load_tui_json(draft_path, kind="proposal draft")
-        build_proposal_assessment_handoff(
-            proposal_draft, build_proposal_handoff(store, args.root, args.run_id),
-        )
-    return build_inline_child_handoff(
-        role=args.role,
-        store=store,
-        project_root=args.root,
-        run_id=args.run_id,
-        proposal_draft=proposal_draft,
-    )
-
-
-def _load_tui_json(path: Path, *, kind: str) -> dict[str, Any]:
-    try:
-        decoded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError(f"{kind} must be one readable JSON object") from error
-    if not isinstance(decoded, dict):
-        raise ValueError(f"{kind} must be one JSON object")
-    return decoded
-
-
-def tui_proposal_draft_handoff(args: argparse.Namespace, store: StateStore) -> int:
-    from nlp_refinement.tui_workflow import (
-        build_proposal_assessment_handoff, build_proposal_handoff, validate_tui_transient_file,
-    )
-
-    draft = _load_tui_json(
-        validate_tui_transient_file(
-            project_root=args.root,
-            transient_root=args.transient_root or args.proposal_draft_file.parent,
-            candidate=args.proposal_draft_file,
-            run_id=args.run_id,
-            kind="proposal draft",
-        ),
-        kind="proposal draft",
-    )
-    handoff = build_proposal_handoff(store, args.root, args.run_id)
-    output(
-        {
-            "command": "tui-proposal-draft-handoff",
-            "proposal_assessment_handoff": build_proposal_assessment_handoff(draft, handoff),
-            "no_model_call_attestation": True,
-            "no_target_write_attestation": True,
-        }
-    )
-    return 0
-
-
-def tui_compose_assessed_proposal(args: argparse.Namespace, store: StateStore) -> int:
-    from nlp_refinement.tui_workflow import (
-        build_proposal_handoff, compose_assessed_v6_proposal, validate_tui_transient_file,
-    )
-
-    handoff = build_proposal_handoff(store, args.root, args.run_id)
-    draft = _load_tui_json(validate_tui_transient_file(
-        project_root=args.root, transient_root=args.transient_root,
-        candidate=args.proposal_draft_file, run_id=args.run_id, kind="proposal draft",
-    ), kind="proposal draft")
-    assessment = _load_tui_json(validate_tui_transient_file(
-        project_root=args.root, transient_root=args.transient_root,
-        candidate=args.proposal_assessment_file, run_id=args.run_id, kind="proposal assessment",
-    ), kind="proposal assessment")
-    output(
-        {
-            "command": "tui-compose-assessed-proposal",
-            "proposal_result": compose_assessed_v6_proposal(draft, assessment, handoff),
-            "no_model_call_attestation": True,
-            "no_target_write_attestation": True,
-        }
-    )
-    return 0
-
-
 def status(args: argparse.Namespace, store: StateStore) -> int:
     run = store.get_run(args.run_id)
     result = public_status(run, len(store.list_events(args.run_id)))
@@ -906,54 +409,6 @@ def resume(args: argparse.Namespace, store: StateStore) -> int:
     return 0
 
 
-def review(args: argparse.Namespace, store: StateStore) -> int:
-    review_result = load_review_result(args.review_result_file)
-    result = ingest_review(
-        store,
-        args.run_id,
-        review_result,
-        snapshot_hash(args.observed_snapshot_hash),
-        args.redaction_status,
-        now_epoch(),
-    )
-    public = public_status(result["run"], len(store.list_events(args.run_id)))
-    public.update(
-        {
-            "command": "review",
-            "review_artifact_id": result["artifact_id"],
-            "new_finding_ids": result["new_finding_ids"],
-            "duplicate_finding_ids": result["duplicate_finding_ids"],
-            "no_material_delta_candidates": result["no_material_delta_candidates"],
-        }
-    )
-    output(public)
-    return 0
-
-
-def patch_proposal(args: argparse.Namespace, store: StateStore) -> int:
-    proposal_result = load_patch_proposal(args.patch_proposal_file)
-    result = ingest_patch_proposal(
-        store,
-        args.run_id,
-        proposal_result,
-        snapshot_hash(args.observed_snapshot_hash),
-        args.redaction_status,
-        now_epoch(),
-    )
-    public = public_status(result["run"], len(store.list_events(args.run_id)))
-    public.update(
-        {
-            "command": "patch-proposal",
-            "proposal_artifact_id": result["artifact_id"],
-            "proposal_count": result["proposal_count"],
-            "recommended_proposal_count": result["recommended_proposal_count"],
-            "no_target_write_attestation": True,
-        }
-    )
-    output(public)
-    return 0
-
-
 def retention_preview(args: argparse.Namespace, store: StateStore) -> int:
     now = args.now if args.now is not None else now_epoch()
     plan = store.retention_preview(now)
@@ -966,20 +421,14 @@ def retention_sweep(args: argparse.Namespace, store: StateStore) -> int:
     # Reports are human-readable projections of accepted ledger content.  Any
     # Batch with a purged child could otherwise retain that content outside the
     # StateStore's retention boundary, so remove only its regular local report.
-    preview = store.retention_preview(now)
-    affected_batches = store.batch_ids_for_run_ids([
-        str(action["run_id"])
-        for action in preview["actions"]
-        if action["action"] == "purge-run"
-    ])
-    applied = store.apply_retention(args.confirm_plan_hash, now)
-    report_dir = store.database_path.parent / "reports"
-    removed_reports: list[str] = []
-    for batch_id in affected_batches:
-        report = report_dir / f"{batch_id}.md"
-        if report.is_file() and not report.is_symlink():
-            report.unlink()
-            removed_reports.append(batch_id)
+    from nlp_refinement.reports import directory, purge_reports
+    with directory(store.database_path.parent) as fd, store.phase_transaction():
+        preview = store.retention_preview(now)
+        affected_batches = store.batch_ids_for_run_ids([
+            str(action["run_id"]) for action in preview["actions"] if action["action"] == "purge-run"
+        ])
+        applied = store.apply_retention(args.confirm_plan_hash, now)
+        removed_reports = [batch_id for batch_id in affected_batches if purge_reports(fd, batch_id)]
     output({"command": "retention-sweep", **applied, "removed_report_batch_ids": removed_reports})
     return 0
 
@@ -992,12 +441,6 @@ def main(argv: list[str] | None = None) -> int:
                 return runtime_identity_command()
             return runtime_resolve_command(args)
         except (DevelopmentRuntimeError, OSError, ValueError) as error:
-            print(f"error: {error}", file=sys.stderr)
-            return 2
-    if args.command == "tui-child-contract":
-        try:
-            return tui_child_contract(args)
-        except ValueError as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
     if args.command == "scan":
@@ -1037,44 +480,10 @@ def main(argv: list[str] | None = None) -> int:
             return batch_status(args, store)
         if args.command == "batch-events":
             return batch_events(args, store)
-        if args.command == "tui-resume-candidates":
-            return tui_resume_candidates(args, store)
-        if args.command == "tui-resume-locators":
-            return tui_resume_locators(store)
-        if args.command == "tui-workflow-disposition":
-            return tui_workflow_disposition(args, store)
-        if args.command == "tui-proposal-handoff":
-            return tui_proposal_handoff(args, store)
-        if args.command == "tui-review-handoff":
-            return tui_review_handoff(args, store)
-        if args.command == "tui-create-transient-root":
-            return tui_create_transient_root(args, store)
-        if args.command == "tui-cleanup-transient-root":
-            return tui_cleanup_transient_root(args, store)
-        if args.command == "tui-record-review":
-            return tui_record_review(args, store)
-        if args.command == "tui-record-generated-dispatch-receipt":
-            return tui_record_generated_dispatch_receipt(args, store)
-        if args.command == "tui-record-child-dispatch-failure":
-            return tui_record_child_dispatch_failure(args, store)
-        if args.command == "tui-record-child-output-failure":
-            return tui_record_child_output_failure(args, store)
-        if args.command == "tui-child-dispatch-receipts":
-            return tui_child_dispatch_receipts(args, store)
-        if args.command == "tui-inline-handoff":
-            return tui_inline_handoff(args, store)
-        if args.command == "tui-proposal-draft-handoff":
-            return tui_proposal_draft_handoff(args, store)
-        if args.command == "tui-compose-assessed-proposal":
-            return tui_compose_assessed_proposal(args, store)
         if args.command == "status":
             return status(args, store)
         if args.command == "resume":
             return resume(args, store)
-        if args.command == "review":
-            return review(args, store)
-        if args.command == "patch-proposal":
-            return patch_proposal(args, store)
         if args.command == "retention-preview":
             return retention_preview(args, store)
         if args.command == "retention-sweep":

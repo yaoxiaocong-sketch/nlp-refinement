@@ -57,28 +57,6 @@ class StateStoreTests(unittest.TestCase):
             self.store.acquire_lease(RUN_ID, "owner-two", now=1_001, ttl_seconds=60)
         self.store.release_lease(RUN_ID, first["token"], now=1_002)
 
-    def test_child_output_diagnostic_rejects_raw_model_content(self) -> None:
-        failure = {
-            "receipt_schema": "tui-child-output-failure/v1",
-            "role": "reviewer",
-            "output_sha256": "c" * 64,
-            "reason_code": "schema-invalid",
-        }
-        diagnostic = {
-            "receipt_schema": "tui-child-output-diagnostic/v1",
-            "role": "reviewer",
-            "output_sha256": "c" * 64,
-            "stage": "review-contract",
-            "code": "missing-fields",
-            "missing_required_fields": ["summary"],
-            "unexpected_field_count": 0,
-            "raw_output": "target-secret",
-        }
-
-        with self.assertRaisesRegex(ValueError, "unexpected fields"):
-            self.store.record_tui_child_output_failure(RUN_ID, failure, now=1_001, diagnostic=diagnostic)
-
-        self.assertEqual(self.store.get_run(RUN_ID)["state"], "DRAFT")
 
     def test_terminal_human_handoff_is_retained_then_purged(self) -> None:
         lease = self.store.acquire_lease(RUN_ID, "owner", now=1_000, ttl_seconds=60)

@@ -34,10 +34,7 @@ class DevelopmentRuntimeTests(unittest.TestCase):
         self.assertTrue(
             {
                 "resume",
-                "tui-create-transient-root",
-                "tui-record-review",
-                "tui-cleanup-transient-root",
-                "patch-proposal",
+                "batch-events", "retention-preview", "retention-sweep",
             }.issubset(TUI_NATIVE_REQUIRED_COMMANDS)
         )
     def setUp(self) -> None:
@@ -182,9 +179,11 @@ class DevelopmentRuntimeTests(unittest.TestCase):
             encoding="utf-8"
         )
 
+        self.assertIn("login=false", skill)
+        self.assertIn("absolute executable returned by that identity", skill)
         self.assertIn("nlp-refinement-controller start", skill)
         self.assertIn("nlp-refinement-controller resume", skill)
-        self.assertIn("does **not** create child threads", skill)
+        self.assertIn("nlp-refinement-batch-codex-exec/v1", skill)
         self.assertNotIn("NLP_REFINEMENT_DEVELOPMENT_RUNTIME_DESCRIPTOR", skill)
 
 

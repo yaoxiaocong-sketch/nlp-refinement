@@ -32,13 +32,13 @@ class RuntimeReleaseConfigTests(unittest.TestCase):
         self.assertEqual(release["plugin"], {"name": "nlp-refinement-cli", "version": version})
         self.assertEqual(release["schema_version"], "nlp-refinement-runtime-release/v4")
         self.assertEqual(release["commands"], ["nlp-refinement", "nlp-refinement-controller"])
-        self.assertEqual(release["tui_native_capability"]["interface_version"], "nlp-refinement-tui-native/v1")
+        self.assertEqual(release["tui_native_capability"]["interface_version"], "nlp-refinement-batch-protocol/v1")
         self.assertIn("runtime-identity", release["tui_native_capability"]["required_subcommands"])
         self.assertEqual(
             release["foreground_controller_capability"],
             {
-                "interface_version": "nlp-refinement-foreground-controller/v1",
-                "required_subcommands": ["runtime-identity", "start", "resume", "status", "probe"],
+                "interface_version": "nlp-refinement-batch-codex-exec/v1",
+                "required_subcommands": ["runtime-identity", "start", "resume", "status", "reports"],
             },
         )
 

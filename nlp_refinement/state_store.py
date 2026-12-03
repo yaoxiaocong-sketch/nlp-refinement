@@ -9,6 +9,7 @@ import secrets
 import sqlite3
 import stat
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -17,6 +18,10 @@ from nlp_refinement.sensitive_data import likely_secret_kind
 
 class StateStoreError(RuntimeError):
     """Base class for durable-local StateStore failures."""
+
+
+class ReusedThread(StateStoreError):
+    """A new turn reported a previously observed context."""
 
 
 class LeaseConflict(StateStoreError):
@@ -102,26 +107,6 @@ RUN_STATES = {
     "STALE", "BLOCKED", "CANCELLED",
 }
 RUN_OUTCOMES = {"IN_PROGRESS"} | TERMINAL_OUTCOMES
-TUI_CHILD_ROLES = {"reviewer", "proposer", "proposal-assessor"}
-TUI_CHILD_DISPATCH_RECEIPT_FIELDS = {
-    "receipt_schema", "role", "child_thread_id", "contract_sha256", "prompt_sha256",
-    "handoff_sha256", "prompt_utf8_bytes", "observed_cwd", "host_role_binding", "child_sandbox",
-}
-TUI_CHILD_DISPATCH_FAILURE_FIELDS = {
-    "receipt_schema", "role", "contract_sha256", "handoff_sha256", "prompt_sha256",
-    "prompt_utf8_bytes", "reason_code",
-}
-TUI_CHILD_DISPATCH_FAILURE_REASONS = {"host-rejected", "host-unavailable", "permission-denied"}
-TUI_CHILD_OUTPUT_FAILURE_FIELDS = {"receipt_schema", "role", "output_sha256", "reason_code"}
-TUI_CHILD_OUTPUT_FAILURE_REASONS = {"schema-invalid", "snapshot-mismatch", "ledger-rejected"}
-TUI_CHILD_OUTPUT_DIAGNOSTIC_FIELDS = {
-    "receipt_schema", "role", "output_sha256", "stage", "code",
-    "missing_required_fields", "unexpected_field_count",
-}
-TUI_CHILD_OUTPUT_DIAGNOSTIC_STAGES = {
-    "json-decode", "top-level", "review-contract", "proposal-draft-contract",
-    "assessment-contract", "final-proposal-ingest",
-}
 UNIFIED_DIFF_DIAGNOSTIC_CODES = frozenset({
     "unified-diff-invalid",
     "unified-diff-malformed-hunk-header",
@@ -136,16 +121,6 @@ UNIFIED_DIFF_DIAGNOSTIC_CODES = frozenset({
     "unified-diff-missing-hunk",
     "unified-diff-missing-file-block",
 })
-TUI_CHILD_OUTPUT_DIAGNOSTIC_CODES = {
-    "invalid-json", "top-level-not-object", "missing-fields", "unexpected-fields",
-    "field-set-mismatch", "type-or-value-constraint", "contract-rejected",
-    "unsupported-schema-or-phase", "field-value-constraint", "no-target-write-attestation-false",
-    "handoff-binding-mismatch", "proposal-coverage-mismatch", "handoff-invariant-mapping-invalid",
-    "finding-reference-invalid", "evidence-binding-mismatch", "authorization-basis-invalid",
-    "target-invariant-missing",
-    "edit-target-reference-mismatch", "edit-old-text-not-found", "edit-old-text-ambiguous",
-    "edit-noop", "edit-overlap", "generated-diff-invalid", "generated-diff-mismatch",
-} | UNIFIED_DIFF_DIAGNOSTIC_CODES
 
 
 def validate_finding_classification(subject_kind: str, evidence_plane: str, category: str) -> None:
@@ -224,6 +199,7 @@ class StateStore:
 
     def __init__(self, database_path: Path | str) -> None:
         self.database_path = Path(database_path)
+        self._phase_connection = ContextVar("phase_connection", default=None)
 
     def initialize(self) -> None:
         state_root = self.database_path.parent
@@ -285,6 +261,8 @@ class StateStore:
                     "STATE_RESET_REQUIRED: ledger lacks the deterministic NL policy tables; "
                     "remove the development state explicitly before using this build"
                 )
+            if "runs" in tables and "phase_records" not in tables:
+                raise StateStoreError("STATE_RESET_REQUIRED: select a new batch workflow state directory")
             connection.execute("PRAGMA journal_mode = WAL")
             connection.execute("PRAGMA foreign_keys = ON")
             connection.executescript(
@@ -362,6 +340,16 @@ class StateStore:
                         (member_status = 'ACTIVE' AND child_run_id IS NOT NULL AND purged_at IS NULL)
                         OR (member_status = 'PURGED' AND child_run_id IS NULL AND purged_at IS NOT NULL)
                     )
+                );
+                CREATE TABLE IF NOT EXISTS phase_records (
+                    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    PRIMARY KEY(run_id, role)
+                );
+                CREATE TABLE IF NOT EXISTS batch_threads (
+                    thread_id TEXT PRIMARY KEY,
+                    batch_id TEXT NOT NULL REFERENCES batches(batch_id) ON DELETE CASCADE
                 );
                 CREATE TABLE IF NOT EXISTS batch_events (
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1199,77 +1187,6 @@ class StateStore:
             for row in rows
         ]
 
-    def record_tui_child_dispatch_receipt(
-        self, run_id: str, receipt: dict[str, Any], now: int,
-    ) -> dict[str, Any]:
-        """Persist one bounded root-attested TUI child-dispatch receipt."""
-        normalized = self._validate_tui_child_dispatch_receipt(receipt)
-        with self._transaction() as connection:
-            run = self._require_run(connection, run_id)
-            if run["state"] in FINAL_STATES:
-                raise InvalidTransition("cannot record a child dispatch receipt for a final run")
-            prior_rows = connection.execute(
-                "SELECT payload_json FROM events WHERE run_id = ? AND event_type = ?",
-                (run_id, "tui-child-dispatch-receipt"),
-            ).fetchall()
-            if any(json.loads(row["payload_json"]) == normalized for row in prior_rows):
-                raise ValueError("an identical child dispatch receipt already exists")
-            updated = self._write_run(connection, run, now)
-            self._record_event(
-                connection, run_id, updated["revision"], "tui-child-dispatch-receipt", normalized, now,
-            )
-        return normalized
-
-    def list_tui_child_dispatch_receipts(self, run_id: str) -> list[dict[str, Any]]:
-        with self._connection() as connection:
-            rows = connection.execute(
-                "SELECT payload_json FROM events WHERE run_id = ? AND event_type = ? ORDER BY sequence",
-                (run_id, "tui-child-dispatch-receipt"),
-            ).fetchall()
-        return [json.loads(row["payload_json"]) for row in rows]
-
-    def record_tui_child_dispatch_failure(
-        self, run_id: str, failure: dict[str, Any], now: int,
-    ) -> dict[str, Any]:
-        """Persist a bounded host-dispatch failure and block the run atomically."""
-        normalized = self._validate_tui_child_dispatch_failure(failure)
-        with self._transaction() as connection:
-            run = self._require_run(connection, run_id)
-            if run["state"] in FINAL_STATES:
-                raise InvalidTransition("cannot record a child dispatch failure for a final run")
-            run["state"] = "BLOCKED"
-            run["outcome"] = "BLOCKED"
-            updated = self._write_run(connection, run, now)
-            self._record_event(
-                connection, run_id, updated["revision"], "tui-child-dispatch-failure", normalized, now,
-            )
-        return {"failure": normalized, "run": updated}
-
-    def record_tui_child_output_failure(
-        self, run_id: str, failure: dict[str, Any], now: int, diagnostic: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Persist a bounded rejected-child-output receipt and block the run."""
-        normalized = self._validate_tui_child_output_failure(failure)
-        normalized_diagnostic = (
-            self._validate_tui_child_output_diagnostic(diagnostic)
-            if diagnostic is not None else None
-        )
-        with self._transaction() as connection:
-            run = self._require_run(connection, run_id)
-            if run["state"] in FINAL_STATES:
-                raise InvalidTransition("cannot record a child output failure for a final run")
-            run["state"] = "BLOCKED"
-            run["outcome"] = "BLOCKED"
-            updated = self._write_run(connection, run, now)
-            self._record_event(
-                connection, run_id, updated["revision"], "tui-child-output-failure", normalized, now,
-            )
-            if normalized_diagnostic is not None:
-                self._record_event(
-                    connection, run_id, updated["revision"], "tui-child-output-diagnostic",
-                    normalized_diagnostic, now,
-                )
-        return {"failure": normalized, "diagnostic": normalized_diagnostic, "run": updated}
 
     def list_findings(self, run_id: str) -> list[dict[str, Any]]:
         with self._connection() as connection:
@@ -1405,7 +1322,52 @@ class StateStore:
             )
 
     @contextmanager
+    def phase_transaction(self, *, read_only=False):
+        """Use one transaction for the phase records, adapters and acceptance receipt."""
+        with self._transaction(read_only=read_only) as connection:
+            token = self._phase_connection.set(connection)
+            try:
+                yield
+            finally:
+                self._phase_connection.reset(token)
+
+    def verify_batch_schema(self):
+        if not self.database_path.is_file():
+            raise StateStoreError("NO_BATCH_LEDGER")
+        with self._connection() as connection:
+            if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='phase_records' AND type='table'").fetchone():
+                raise StateStoreError("STATE_RESET_REQUIRED")
+
+    def phase_record(self, run_id, role):
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT body FROM phase_records WHERE run_id=? AND role=?", (run_id, role)
+            ).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def save_phase(self, run_id, role, record):
+        with self._transaction() as connection:
+            connection.execute("INSERT INTO phase_records VALUES(?,?,?)", (run_id, role, self._dump(record)))
+
+    def claim_thread(self, batch_id, thread):
+        with self._transaction() as connection:
+            try:
+                connection.execute("INSERT INTO batch_threads VALUES(?,?)", (thread, batch_id))
+            except sqlite3.IntegrityError as error:
+                raise ReusedThread("thread-reused") from error
+
+    def phase_event(self, batch_id, event, facts, now):
+        with self._transaction() as connection:
+            connection.execute(
+                "INSERT INTO batch_events(batch_id,event_type,payload_json,created_at) VALUES(?,?,?,?)",
+                (batch_id, event, self._dump(facts), now),
+            )
+
+    @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
+        if self._phase_connection.get() is not None:
+            yield self._phase_connection.get()
+            return
         connection = sqlite3.connect(self.database_path, timeout=5, isolation_level=None)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
@@ -1415,9 +1377,12 @@ class StateStore:
             connection.close()
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def _transaction(self, *, read_only=False) -> Iterator[sqlite3.Connection]:
+        if self._phase_connection.get() is not None:
+            yield self._phase_connection.get()
+            return
         with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
             try:
                 yield connection
             except Exception:
@@ -1563,90 +1528,6 @@ class StateStore:
         if run["state"] != "DRAFT" or run["outcome"] != "IN_PROGRESS" or run["revision"] != 0:
             raise ValueError("a new run must start at DRAFT revision 0 with IN_PROGRESS outcome")
 
-    @staticmethod
-    def _validate_tui_child_dispatch_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
-        if set(receipt) != TUI_CHILD_DISPATCH_RECEIPT_FIELDS:
-            raise ValueError("tui child dispatch receipt has unexpected fields")
-        if receipt["receipt_schema"] != "tui-child-dispatch-receipt/v2":
-            raise ValueError("tui child dispatch receipt schema is invalid")
-        if receipt["role"] not in TUI_CHILD_ROLES:
-            raise ValueError("tui child dispatch receipt role is invalid")
-        # Codex generic children can be exposed as a UUID-like identifier or as
-        # a host-owned canonical task path such as ``/root/resume_proposer``.
-        # Preserve the host-returned handle exactly, but keep it bounded and
-        # content-free rather than accepting arbitrary display text.
-        if re.fullmatch(
-            r"(?:[A-Za-z0-9][A-Za-z0-9._:-]{0,127}|/(?:[A-Za-z0-9][A-Za-z0-9._:-]{0,127})(?:/[A-Za-z0-9][A-Za-z0-9._:-]{0,127})*)",
-            str(receipt["child_thread_id"]),
-        ) is None or len(str(receipt["child_thread_id"]).encode("utf-8")) > 256:
-            raise ValueError("tui child dispatch receipt thread ID is invalid")
-        for field in ("contract_sha256", "handoff_sha256", "prompt_sha256"):
-            if re.fullmatch(r"[a-f0-9]{64}", str(receipt[field])) is None:
-                raise ValueError(f"tui child dispatch receipt {field} is invalid")
-        byte_count = receipt["prompt_utf8_bytes"]
-        if not isinstance(byte_count, int) or isinstance(byte_count, bool) or byte_count < 1:
-            raise ValueError("tui child dispatch receipt prompt_utf8_bytes is invalid")
-        for field in ("observed_cwd", "host_role_binding", "child_sandbox"):
-            if receipt[field] != "unverified":
-                raise ValueError(f"tui child dispatch receipt {field} must be unverified")
-        return dict(receipt)
-
-    @staticmethod
-    def _validate_tui_child_dispatch_failure(failure: dict[str, Any]) -> dict[str, Any]:
-        if set(failure) != TUI_CHILD_DISPATCH_FAILURE_FIELDS:
-            raise ValueError("tui child dispatch failure has unexpected fields")
-        if failure["receipt_schema"] != "tui-child-dispatch-failure/v1":
-            raise ValueError("tui child dispatch failure schema is invalid")
-        if failure["role"] not in TUI_CHILD_ROLES:
-            raise ValueError("tui child dispatch failure role is invalid")
-        for field in ("contract_sha256", "handoff_sha256", "prompt_sha256"):
-            if re.fullmatch(r"[a-f0-9]{64}", str(failure[field])) is None:
-                raise ValueError(f"tui child dispatch failure {field} is invalid")
-        byte_count = failure["prompt_utf8_bytes"]
-        if not isinstance(byte_count, int) or isinstance(byte_count, bool) or byte_count < 1:
-            raise ValueError("tui child dispatch failure prompt_utf8_bytes is invalid")
-        if failure["reason_code"] not in TUI_CHILD_DISPATCH_FAILURE_REASONS:
-            raise ValueError("tui child dispatch failure reason_code is invalid")
-        return dict(failure)
-
-    @staticmethod
-    def _validate_tui_child_output_failure(failure: dict[str, Any]) -> dict[str, Any]:
-        if set(failure) != TUI_CHILD_OUTPUT_FAILURE_FIELDS:
-            raise ValueError("tui child output failure has unexpected fields")
-        if failure["receipt_schema"] != "tui-child-output-failure/v1":
-            raise ValueError("tui child output failure schema is invalid")
-        if failure["role"] not in TUI_CHILD_ROLES:
-            raise ValueError("tui child output failure role is invalid")
-        if re.fullmatch(r"[a-f0-9]{64}", str(failure["output_sha256"])) is None:
-            raise ValueError("tui child output failure output_sha256 is invalid")
-        if failure["reason_code"] not in TUI_CHILD_OUTPUT_FAILURE_REASONS:
-            raise ValueError("tui child output failure reason_code is invalid")
-        return dict(failure)
-
-    @staticmethod
-    def _validate_tui_child_output_diagnostic(diagnostic: dict[str, Any]) -> dict[str, Any]:
-        if set(diagnostic) != TUI_CHILD_OUTPUT_DIAGNOSTIC_FIELDS:
-            raise ValueError("tui child output diagnostic has unexpected fields")
-        if diagnostic["receipt_schema"] != "tui-child-output-diagnostic/v1":
-            raise ValueError("tui child output diagnostic schema is invalid")
-        if diagnostic["role"] not in TUI_CHILD_ROLES:
-            raise ValueError("tui child output diagnostic role is invalid")
-        if re.fullmatch(r"[a-f0-9]{64}", str(diagnostic["output_sha256"])) is None:
-            raise ValueError("tui child output diagnostic output_sha256 is invalid")
-        if diagnostic["stage"] not in TUI_CHILD_OUTPUT_DIAGNOSTIC_STAGES:
-            raise ValueError("tui child output diagnostic stage is invalid")
-        if diagnostic["code"] not in TUI_CHILD_OUTPUT_DIAGNOSTIC_CODES:
-            raise ValueError("tui child output diagnostic code is invalid")
-        missing = diagnostic["missing_required_fields"]
-        if not isinstance(missing, list) or any(
-            not isinstance(item, str) or re.fullmatch(r"[a-z][a-z0-9_]*(?:\[\d+\])?(?:\.[a-z][a-z0-9_]*)?", item) is None
-            for item in missing
-        ):
-            raise ValueError("tui child output diagnostic missing_required_fields is invalid")
-        unexpected = diagnostic["unexpected_field_count"]
-        if not isinstance(unexpected, int) or isinstance(unexpected, bool) or unexpected < 0:
-            raise ValueError("tui child output diagnostic unexpected_field_count is invalid")
-        return dict(diagnostic)
 
     @staticmethod
     def _require_artifact_refs(connection: sqlite3.Connection, run_id: str, refs: list[str]) -> None:

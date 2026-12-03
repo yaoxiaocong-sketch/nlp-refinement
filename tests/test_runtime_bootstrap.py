@@ -43,11 +43,11 @@ class RuntimeBootstrapTests(unittest.TestCase):
             },
             "commands": ["nlp-refinement", "nlp-refinement-controller"],
             "tui_native_capability": {
-                "interface_version": "nlp-refinement-tui-native/v1",
+                "interface_version": "nlp-refinement-batch-protocol/v1",
                 "required_subcommands": list(self.module.TUI_NATIVE_SUBCOMMANDS),
             },
             "foreground_controller_capability": {
-                "interface_version": "nlp-refinement-foreground-controller/v1",
+                "interface_version": "nlp-refinement-batch-codex-exec/v1",
                 "required_subcommands": list(self.module.CONTROLLER_SUBCOMMANDS),
             },
         }
@@ -81,7 +81,7 @@ class RuntimeBootstrapTests(unittest.TestCase):
                 "schema_version": "nlp-refinement-controller-runtime-identity/v1",
                 "distribution_name": "nlp-refinement-cli",
                 "distribution_version": "0.9.0",
-                "interface_version": "nlp-refinement-foreground-controller/v1",
+                "interface_version": "nlp-refinement-batch-codex-exec/v1",
                 "commands": list(self.module.CONTROLLER_SUBCOMMANDS),
                 "executable": str(executable),
                 "no_target_write_attestation": True,
@@ -90,7 +90,7 @@ class RuntimeBootstrapTests(unittest.TestCase):
             "schema_version": "nlp-refinement-runtime-identity/v1",
             "distribution_name": "nlp-refinement-cli",
             "distribution_version": "0.9.0",
-            "interface_version": "nlp-refinement-tui-native/v1",
+            "interface_version": "nlp-refinement-batch-protocol/v1",
             "commands": list(self.module.TUI_NATIVE_SUBCOMMANDS),
             "executable": str(executable),
             "no_model_call_attestation": True,

@@ -39,32 +39,8 @@ artifacts without an explicit developer decision.
   "expected_identity": {
     "distribution_name": "nlp-refinement-cli",
     "distribution_version": "<feature-build-version>",
-    "interface_version": "nlp-refinement-tui-native/v1",
-    "commands": [
-      "runtime-identity",
-      "scan",
-      "policy-observe",
-      "capability-review",
-      "batch-create",
-      "resume",
-      "tui-resume-locators",
-      "tui-resume-candidates",
-      "tui-workflow-disposition",
-      "tui-review-handoff",
-      "tui-proposal-handoff",
-      "tui-proposal-draft-handoff",
-      "tui-compose-assessed-proposal",
-      "tui-create-transient-root",
-      "tui-record-review",
-      "tui-record-generated-dispatch-receipt",
-      "tui-record-child-dispatch-failure",
-      "tui-record-child-output-failure",
-      "tui-child-dispatch-receipts",
-      "tui-cleanup-transient-root",
-      "tui-child-contract",
-      "tui-inline-handoff",
-      "patch-proposal"
-    ]
+    "interface_version": "nlp-refinement-batch-protocol/v1",
+    "commands": ["runtime-identity", "runtime-resolve", "scan", "policy-observe", "capability-review", "batch-create", "batch-status", "batch-events", "status", "resume", "retention-preview", "retention-sweep"]
   }
 }
 ```

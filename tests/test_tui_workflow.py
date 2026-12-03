@@ -19,20 +19,16 @@ from nlp_refinement.tui_workflow import (
     SnapshotStaleError,
     WorkflowStateError,
     WorkflowValidationError,
-    build_child_dispatch_receipt,
     build_child_contract,
-    build_inline_child_handoff,
     build_proposal_handoff,
     build_proposal_assessment_handoff,
     build_reviewer_handoff,
     compose_assessed_v6_proposal,
-    create_tui_transient_root,
     find_resumable_locators,
     find_resumable_batches,
     proposal_draft_hash,
     validate_proposal_assessment,
     validate_proposal_draft,
-    validate_tui_transient_file,
     workflow_disposition,
 )
 
@@ -241,127 +237,6 @@ class TuiWorkflowTests(unittest.TestCase):
         del proposal["review_artifact_id"]
         with self.assertRaises(PatchProposalInputError):
             validate_patch_proposal(proposal)
-
-    def test_inline_handoffs_are_unbounded_and_do_not_require_child_cli_or_state_access(self) -> None:
-        reviewer = build_inline_child_handoff(
-            role="reviewer", store=self.store, project_root=self.root, run_id=self.run_id,
-        )
-        self._accept_review()
-        proposer = build_inline_child_handoff(
-            role="proposer", store=self.store, project_root=self.root, run_id=self.run_id,
-        )
-        fixture = json.loads((ROOT / "fixtures/v6/patch-proposal-result.json").read_text(encoding="utf-8"))
-        draft = {
-            "schema_version": "proposal-draft/v2",
-            "phase_name": "proposal-draft",
-            "proposer_id": "tui-native-proposer",
-            "summary": fixture["summary"],
-            "base_snapshot_hash": self.snapshot,
-            "review_artifact_id": proposer["phase_handoff"]["review_artifact_id"],
-            "no_target_write_attestation": True,
-            "proposals": [
-                {key: value for key, value in fixture["proposals"][0].items() if key != "assessment"}
-            ],
-        }
-        draft["proposals"][0]["finding_id"] = proposer["phase_handoff"]["open_finding_ids"][0]
-        draft["proposals"][0]["causal_evidence_refs"] = [draft["review_artifact_id"]]
-        draft = self._as_v2_edit_intent(draft, proposer["phase_handoff"])
-        draft = validate_proposal_draft(draft, proposer["phase_handoff"])
-        assessor = build_inline_child_handoff(
-            role="proposal-assessor", store=self.store, project_root=self.root, run_id=self.run_id,
-            proposal_draft=draft,
-        )
-
-        for inline in (reviewer, proposer, assessor):
-            self.assertGreater(inline["prompt_utf8_bytes"], 1_000)
-            self.assertEqual(inline["prompt_sha256"], hashlib.sha256(inline["prompt"].encode("utf-8")).hexdigest())
-            self.assertTrue(inline["prompt"].endswith("\n"))
-            self.assertEqual(len(inline["handoff_sha256"]), 64)
-            self.assertIn("BEGIN-ROOT-INLINE-HANDOFF", inline["prompt"])
-            self.assertNotIn("--state-root", inline["prompt"])
-            self.assertNotIn("state.db", inline["prompt"])
-            self.assertNotIn("sqlite", inline["prompt"].lower())
-            self.assertNotIn("tui-review-handoff", inline["prompt"])
-            self.assertNotIn("tui-proposal-handoff", inline["prompt"])
-            self.assertNotIn("tui-proposal-draft-handoff", inline["prompt"])
-            receipt = build_child_dispatch_receipt(
-                inline, submitted_prompt=str(inline["prompt"]), child_thread_id="thread-fixture",
-            )
-            self.assertEqual(receipt["receipt_schema"], "tui-child-dispatch-receipt/v2")
-            self.assertEqual(receipt["role"], inline["role"])
-            self.assertEqual(receipt["prompt_sha256"], inline["prompt_sha256"])
-            self.assertEqual(receipt["handoff_sha256"], inline["handoff_sha256"])
-            self.assertEqual(receipt["observed_cwd"], "unverified")
-            with self.assertRaisesRegex(WorkflowStateError, "does not match"):
-                build_child_dispatch_receipt(
-                    inline, submitted_prompt=str(inline["prompt"]) + " ",
-                    child_thread_id="thread-fixture",
-                )
-
-    def test_inline_handoff_delivers_root_verified_reviewer_facts_without_child_cli_access(self) -> None:
-        inline = build_inline_child_handoff(
-            role="reviewer", store=self.store, project_root=self.root, run_id=self.run_id,
-        )
-
-        self.assertEqual(inline["inline_handoff_version"], "tui-inline-handoff/v1")
-        self.assertEqual(inline["role"], "reviewer")
-        self.assertEqual(inline["phase_handoff"]["snapshot_hash"], self.snapshot)
-        self.assertGreater(inline["prompt_utf8_bytes"], 1_000)
-        self.assertNotIn("tui-review-handoff", inline["prompt"])
-        self.assertNotIn("--state-root", inline["prompt"])
-        self.assertNotIn("state.db", inline["prompt"])
-        self.assertNotIn("sqlite", inline["prompt"].lower())
-
-    def test_tui_transient_files_must_be_private_system_temporary_files_outside_project_root(self) -> None:
-        transient_root = create_tui_transient_root(self.root, self.run_id)
-        accepted = transient_root / "review-result.json"
-        accepted.write_text("{}", encoding="utf-8")
-        self.assertEqual(
-            validate_tui_transient_file(
-                project_root=self.root,
-                transient_root=transient_root,
-                candidate=accepted,
-                run_id=self.run_id,
-                kind="review result",
-            ),
-            accepted.resolve(strict=True),
-        )
-
-        target_file = self.root / ".reviewer-output.json"
-        target_file.write_text("{}", encoding="utf-8")
-        with self.assertRaisesRegex(WorkflowStateError, "outside the project root"):
-            validate_tui_transient_file(
-                project_root=self.root,
-                transient_root=self.root,
-                candidate=target_file,
-                run_id=self.run_id,
-                kind="review result",
-            )
-
-        hard_link = transient_root / "hard-linked-review-result.json"
-        os.link(target_file, hard_link)
-        with self.assertRaisesRegex(WorkflowStateError, "hard-linked"):
-            validate_tui_transient_file(
-                project_root=self.root,
-                transient_root=transient_root,
-                candidate=hard_link,
-                run_id=self.run_id,
-                kind="review result",
-            )
-
-    def test_controller_decision_stops_changed_snapshots_before_any_proposal_child(self) -> None:
-        decision = (ROOT / "docs/HOST_OWNED_CONTROLLER_DECISION.md").read_text(encoding="utf-8")
-        self.assertIn("SNAPSHOT_STALE", decision)
-        self.assertIn("no\n   dependent child", decision)
-
-    def test_skill_delegates_to_controller_and_preserves_child_boundaries(self) -> None:
-        skill = (ROOT / ".agents/skills/nlp-review-propose/SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("nlp-refinement-controller start", skill)
-        self.assertIn("does **not** create child threads", skill)
-        self.assertIn("no need to read the\n  owner-local SQLite ledger", skill)
-        self.assertIn("no_target_write_attestation", skill)
-        self.assertIn("capability-review status", skill)
-        self.assertIn("$nlp-review-propose maintenance", skill)
 
     def test_ready_run_needs_review(self) -> None:
         run = self.store.get_run(self.run_id)

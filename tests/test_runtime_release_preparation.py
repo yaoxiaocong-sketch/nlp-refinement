@@ -96,11 +96,11 @@ class RuntimeReleasePreparationTests(unittest.TestCase):
             self.assertEqual(manifest["wheel"]["size_bytes"], len(wheel.read_bytes()))
             self.assertEqual(manifest["schema_version"], "nlp-refinement-runtime-release/v4")
             self.assertEqual(manifest["tui_native_capability"], {
-                "interface_version": "nlp-refinement-tui-native/v1",
+                "interface_version": "nlp-refinement-batch-protocol/v1",
                 "required_subcommands": list(self.prepare.TUI_NATIVE_SUBCOMMANDS),
             })
             self.assertEqual(manifest["foreground_controller_capability"], {
-                "interface_version": "nlp-refinement-foreground-controller/v1",
+                "interface_version": "nlp-refinement-batch-codex-exec/v1",
                 "required_subcommands": list(self.prepare.CONTROLLER_SUBCOMMANDS),
             })
             self.assertEqual(config["plugin_version"], "1.2.3")
@@ -184,11 +184,11 @@ class RuntimeReleasePreparationTests(unittest.TestCase):
                 },
                 "commands": ["nlp-refinement", "nlp-refinement-controller"],
                 "tui_native_capability": {
-                    "interface_version": "nlp-refinement-tui-native/v1",
+                    "interface_version": "nlp-refinement-batch-protocol/v1",
                     "required_subcommands": list(self.prepare.TUI_NATIVE_SUBCOMMANDS),
                 },
                 "foreground_controller_capability": {
-                    "interface_version": "nlp-refinement-foreground-controller/v1",
+                    "interface_version": "nlp-refinement-batch-codex-exec/v1",
                     "required_subcommands": list(self.prepare.CONTROLLER_SUBCOMMANDS),
                 },
             }
@@ -239,11 +239,11 @@ class RuntimeReleasePreparationTests(unittest.TestCase):
                 },
                 "commands": ["nlp-refinement", "nlp-refinement-controller"],
                 "tui_native_capability": {
-                    "interface_version": "nlp-refinement-tui-native/v1",
+                    "interface_version": "nlp-refinement-batch-protocol/v1",
                     "required_subcommands": list(self.prepare.TUI_NATIVE_SUBCOMMANDS),
                 },
                 "foreground_controller_capability": {
-                    "interface_version": "nlp-refinement-foreground-controller/v1",
+                    "interface_version": "nlp-refinement-batch-codex-exec/v1",
                     "required_subcommands": list(self.prepare.CONTROLLER_SUBCOMMANDS),
                 },
             }

@@ -78,7 +78,7 @@ def _canonical_relative(value: str) -> bool:
 
 def _load_declaration(root: Path) -> tuple[dict[str, dict[str, str]], str]:
     path = root / _DECLARATION_PATH
-    if path.is_symlink() or (path.exists() and not path.is_file()):
+    if path.parent.is_symlink() or path.is_symlink() or (path.exists() and not path.is_file()):
         raise ValueError("POLICY_DECLARATION_INVALID: declaration must be a regular non-symlink file")
     if not path.exists():
         return {}, ""

@@ -29,17 +29,23 @@ REQUIRED_COMMANDS = (
     "nlp-refinement",
     "nlp-refinement-controller",
 )
-TUI_NATIVE_INTERFACE = "nlp-refinement-tui-native/v1"
+TUI_NATIVE_INTERFACE = "nlp-refinement-batch-protocol/v1"
 TUI_NATIVE_SUBCOMMANDS = (
-    "runtime-identity", "scan", "policy-observe", "capability-review", "batch-create", "tui-resume-locators", "resume",
-    "tui-resume-candidates", "tui-workflow-disposition", "tui-review-handoff",
-    "tui-proposal-handoff", "tui-proposal-draft-handoff", "tui-compose-assessed-proposal",
-    "tui-create-transient-root", "tui-record-review", "tui-record-generated-dispatch-receipt", "tui-record-child-dispatch-failure", "tui-record-child-output-failure",
-    "tui-child-dispatch-receipts", "tui-cleanup-transient-root", "tui-child-contract",
-    "tui-inline-handoff", "patch-proposal",
+    "runtime-identity",
+    "runtime-resolve",
+    "scan",
+    "policy-observe",
+    "capability-review",
+    "batch-create",
+    "batch-status",
+    "batch-events",
+    "status",
+    "resume",
+    "retention-preview",
+    "retention-sweep",
 )
-CONTROLLER_INTERFACE = "nlp-refinement-foreground-controller/v1"
-CONTROLLER_SUBCOMMANDS = ("runtime-identity", "start", "resume", "status", "probe")
+CONTROLLER_INTERFACE = "nlp-refinement-batch-codex-exec/v1"
+CONTROLLER_SUBCOMMANDS = ("runtime-identity", "start", "resume", "status", "reports")
 VERSION_PATTERN = re.compile(r'^CLI_VERSION\s*=\s*"(?P<version>[^"]+)"\s*$', re.MULTILINE)
 
 

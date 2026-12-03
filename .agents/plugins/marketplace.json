@@ -9,7 +9,7 @@
       "source": {
         "source": "url",
         "url": "https://github.com/yaoxiaocong-sketch/nlp-refinement.git",
-        "ref": "v0.16.2"
+        "ref": "v0.17.0rc1"
       },
       "policy": {
         "installation": "AVAILABLE",

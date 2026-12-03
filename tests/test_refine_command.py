@@ -21,6 +21,62 @@ DRIFTED_SNAPSHOT = "c" * 64
 ROOT = Path(__file__).resolve().parents[1]
 
 
+import argparse
+from contextlib import redirect_stdout
+import io
+from nlp_refinement.patch_proposal_adapter import ingest_patch_proposal, load_patch_proposal
+from nlp_refinement.review_adapter import ingest_review, load_review_result
+from nlp_refinement.refine import public_status, snapshot_hash, now_epoch, output
+
+
+def review(args: argparse.Namespace, store: StateStore) -> int:
+    review_result = load_review_result(args.review_result_file)
+    result = ingest_review(
+        store,
+        args.run_id,
+        review_result,
+        snapshot_hash(args.observed_snapshot_hash),
+        args.redaction_status,
+        now_epoch(),
+    )
+    public = public_status(result["run"], len(store.list_events(args.run_id)))
+    public.update(
+        {
+            "command": "review",
+            "review_artifact_id": result["artifact_id"],
+            "new_finding_ids": result["new_finding_ids"],
+            "duplicate_finding_ids": result["duplicate_finding_ids"],
+            "no_material_delta_candidates": result["no_material_delta_candidates"],
+        }
+    )
+    output(public)
+    return 0
+
+
+def patch_proposal(args: argparse.Namespace, store: StateStore) -> int:
+    proposal_result = load_patch_proposal(args.patch_proposal_file)
+    result = ingest_patch_proposal(
+        store,
+        args.run_id,
+        proposal_result,
+        snapshot_hash(args.observed_snapshot_hash),
+        args.redaction_status,
+        now_epoch(),
+    )
+    public = public_status(result["run"], len(store.list_events(args.run_id)))
+    public.update(
+        {
+            "command": "patch-proposal",
+            "proposal_artifact_id": result["artifact_id"],
+            "proposal_count": result["proposal_count"],
+            "recommended_proposal_count": result["recommended_proposal_count"],
+            "no_target_write_attestation": True,
+        }
+    )
+    output(public)
+    return 0
+
+
 class RefineCommandTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -35,6 +91,18 @@ class RefineCommandTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def invoke(self, *args: str) -> subprocess.CompletedProcess[str]:
+        if args[0] in ("review", "patch-proposal"):
+            options = {key[2:].replace("-", "_"): value for key, value in zip(args[1::2], args[2::2])}
+            file_key = "review_result_file" if args[0] == "review" else "patch_proposal_file"
+            options[file_key] = Path(options[file_key])
+            captured = io.StringIO()
+            try:
+                with redirect_stdout(captured):
+                    adapter = review if args[0] == "review" else patch_proposal
+                    adapter(argparse.Namespace(**options), StateStore(self.state_root / "state.db"))
+            except (ValueError, OSError) as error:
+                return subprocess.CompletedProcess(args, 2, "", str(error))
+            return subprocess.CompletedProcess(args, 0, captured.getvalue(), "")
         return subprocess.run(
             [sys.executable, "-m", "nlp_refinement.refine", "--state-root", str(self.state_root), *args],
             cwd=ROOT,
@@ -114,23 +182,6 @@ class RefineCommandTests(unittest.TestCase):
         self.assertEqual(acknowledged.returncode, 0, acknowledged.stderr)
         self.assertEqual(json.loads(acknowledged.stdout)["event"]["state"], "ACKNOWLEDGED")
 
-    def test_tui_child_contract_is_read_only_and_cannot_fall_back_to_an_unknown_role(self) -> None:
-        proposer = self.invoke("tui-child-contract", "--role", "proposer")
-
-        self.assertEqual(proposer.returncode, 0, proposer.stderr)
-        rendered = json.loads(proposer.stdout)
-        self.assertEqual(rendered["command"], "tui-child-contract")
-        self.assertEqual(rendered["child_contract"]["role"], "proposer")
-        self.assertEqual(rendered["child_contract"]["output_schema"], "proposal-draft/v2")
-        self.assertTrue(rendered["no_model_call_attestation"])
-        self.assertTrue(rendered["no_target_write_attestation"])
-        self.assertFalse((self.state_root / "state.db").exists())
-
-        unknown = self.invoke("tui-child-contract", "--role", "repairer")
-
-        self.assertEqual(unknown.returncode, 2)
-        self.assertIn("invalid choice", unknown.stderr)
-        self.assertFalse((self.state_root / "state.db").exists())
 
     def test_batch_create_atomically_creates_ready_child_runs_without_model_calls(self) -> None:
         (self.target / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
@@ -160,472 +211,6 @@ class RefineCommandTests(unittest.TestCase):
         self.assertEqual(inspected.returncode, 0, inspected.stderr)
         self.assertEqual(json.loads(inspected.stdout)["batch"], batch)
 
-    def test_tui_resume_candidates_is_project_scoped_and_read_only(self) -> None:
-        (self.target / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
-        created = self.invoke(
-            "batch-create", str(self.target), "--expected-inventory-hash", self.current_inventory_hash(),
-        )
-        self.assertEqual(created.returncode, 0, created.stderr)
-
-        queried = self.invoke("tui-resume-candidates", str(self.target))
-
-        self.assertEqual(queried.returncode, 0, queried.stderr)
-        rendered = json.loads(queried.stdout)
-        self.assertEqual(rendered["command"], "tui-resume-candidates")
-        self.assertEqual(len(rendered["batches"]), 1)
-        self.assertTrue(rendered["no_model_call_attestation"])
-        self.assertTrue(rendered["no_target_write_attestation"])
-
-    def test_tui_resume_locators_reads_the_ledger_without_a_current_project_root(self) -> None:
-        (self.target / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
-        created = self.invoke(
-            "batch-create", str(self.target), "--expected-inventory-hash", self.current_inventory_hash(),
-        )
-        self.assertEqual(created.returncode, 0, created.stderr)
-
-        queried = self.invoke("tui-resume-locators")
-
-        self.assertEqual(queried.returncode, 0, queried.stderr)
-        rendered = json.loads(queried.stdout)
-        self.assertEqual(rendered["command"], "tui-resume-locators")
-        self.assertEqual(len(rendered["locators"]), 1)
-        self.assertEqual(rendered["locators"][0]["target_project_root"], str(self.target.resolve()))
-        self.assertEqual(rendered["unavailable"], [])
-        self.assertTrue(rendered["no_model_call_attestation"])
-        self.assertTrue(rendered["no_target_write_attestation"])
-
-    def test_tui_proposal_handoff_uses_accepted_review_and_current_batch_snapshot(self) -> None:
-        artifact = self.target / "AGENTS.md"
-        artifact.write_text("# rules\n", encoding="utf-8")
-        created = self.invoke(
-            "batch-create", str(self.target), "--expected-inventory-hash", self.current_inventory_hash(),
-        )
-        self.assertEqual(created.returncode, 0, created.stderr)
-        batch = json.loads(created.stdout)["batch"]
-        item = batch["items"][0]
-        reviewed = self.review(
-            str(item["child_run_id"]),
-            self.write_review_result(),
-            observed_snapshot=str(item["snapshot_hash"]),
-        )
-        self.assertEqual(reviewed.returncode, 0, reviewed.stderr)
-        review_artifact_id = json.loads(reviewed.stdout)["review_artifact_id"]
-
-        handoff = self.invoke(
-            "tui-proposal-handoff", str(self.target), "--run-id", str(item["child_run_id"]),
-        )
-
-        self.assertEqual(handoff.returncode, 0, handoff.stderr)
-        rendered = json.loads(handoff.stdout)
-        proposal_handoff = rendered["proposal_handoff"]
-        self.assertEqual(proposal_handoff["review_artifact_id"], review_artifact_id)
-        self.assertEqual(proposal_handoff["snapshot_hash"], item["snapshot_hash"])
-        self.assertEqual(proposal_handoff["artifact_model_view"], "# rules\n")
-        self.assertTrue(rendered["no_model_call_attestation"])
-        self.assertTrue(rendered["no_target_write_attestation"])
-
-    def test_tui_reviewer_inline_handoff_does_not_require_an_assessor_transient_root(self) -> None:
-        artifact = self.target / "AGENTS.md"
-        artifact.write_text("# rules\n", encoding="utf-8")
-        created = self.invoke(
-            "batch-create", str(self.target), "--expected-inventory-hash", self.current_inventory_hash(),
-        )
-        self.assertEqual(created.returncode, 0, created.stderr)
-        run_id = str(json.loads(created.stdout)["batch"]["items"][0]["child_run_id"])
-
-        captured = io.StringIO()
-        with redirect_stdout(captured):
-            self.assertEqual(
-                main([
-                    "--state-root", str(self.state_root), "tui-inline-handoff", str(self.target),
-                    "--run-id", run_id, "--role", "reviewer",
-                ]),
-                0,
-            )
-
-        rendered = json.loads(captured.getvalue())["inline_child_handoff"]
-        self.assertEqual(rendered["role"], "reviewer")
-        self.assertIn("BEGIN-ROOT-INLINE-HANDOFF", rendered["prompt"])
-        self.assertNotIn("tui-review-handoff", rendered["prompt"])
-        self.assertNotIn("--state-root", rendered["prompt"])
-
-    def test_tui_dispatch_receipt_is_persisted_before_scratch_cleanup(self) -> None:
-        artifact = self.target / "AGENTS.md"
-        artifact.write_text("# rules\n", encoding="utf-8")
-        created = self.invoke(
-            "batch-create", str(self.target), "--expected-inventory-hash", self.current_inventory_hash(),
-        )
-        self.assertEqual(created.returncode, 0, created.stderr)
-        run_id = str(json.loads(created.stdout)["batch"]["items"][0]["child_run_id"])
-        scratch = self.create_tui_scratch(run_id)
-        inline = self.invoke(
-            "tui-inline-handoff", str(self.target), "--run-id", run_id, "--role", "reviewer",
-        )
-        self.assertEqual(inline.returncode, 0, inline.stderr)
-        prompt_file = scratch / "submitted-reviewer-prompt.txt"
-        prompt_file.write_text(
-            json.loads(inline.stdout)["inline_child_handoff"]["prompt"], encoding="utf-8",
-        )
-
-        recorded = self.invoke(
-            "tui-record-generated-dispatch-receipt", str(self.target), "--run-id", run_id,
-            "--role", "reviewer", "--child-thread-id", "/root/test-reviewer",
-            "--submitted-prompt-file", str(prompt_file), "--transient-root", str(scratch),
-        )
-
-        self.assertEqual(recorded.returncode, 0, recorded.stderr)
-        receipt = json.loads(recorded.stdout)["receipt"]
-        self.assertEqual(json.loads(recorded.stdout)["receipt"], receipt)
-        cleaned = self.invoke(
-            "tui-cleanup-transient-root", str(self.target), "--run-id", run_id, "--transient-root", str(scratch),
-        )
-        self.assertEqual(cleaned.returncode, 0, cleaned.stderr)
-        listed = self.invoke("tui-child-dispatch-receipts", str(self.target), "--run-id", run_id)
-        self.assertEqual(listed.returncode, 0, listed.stderr)
-        self.assertEqual(json.loads(listed.stdout)["receipts"], [receipt])
-
-    def test_tui_generated_dispatch_receipt_binds_the_exact_submitted_inline_prompt(self) -> None:
-        artifact = self.target / "AGENTS.md"
-        artifact.write_text("# rules\n", encoding="utf-8")
-        created = self.invoke(
-            "batch-create", str(self.target), "--expected-inventory-hash", self.current_inventory_hash(),
-        )
-        self.assertEqual(created.returncode, 0, created.stderr)
-        run_id = str(json.loads(created.stdout)["batch"]["items"][0]["child_run_id"])
-        scratch = self.create_tui_scratch(run_id)
-        inline = self.invoke(
-            "tui-inline-handoff", str(self.target), "--run-id", run_id, "--role", "reviewer",
-        )
-        self.assertEqual(inline.returncode, 0, inline.stderr)
-        submitted_prompt = scratch / "submitted-reviewer-prompt.txt"
-        submitted_prompt.write_text(
-            json.loads(inline.stdout)["inline_child_handoff"]["prompt"], encoding="utf-8",
-        )
-
-        recorded = self.invoke(
-            "tui-record-generated-dispatch-receipt", str(self.target), "--run-id", run_id,
-            "--role", "reviewer", "--child-thread-id", "/root/test-reviewer",
-            "--submitted-prompt-file", str(submitted_prompt), "--transient-root", str(scratch),
-        )
-
-        self.assertEqual(recorded.returncode, 0, recorded.stderr)
-        receipt = json.loads(recorded.stdout)["receipt"]
-        self.assertEqual(receipt["receipt_schema"], "tui-child-dispatch-receipt/v2")
-        self.assertEqual(receipt["child_thread_id"], "/root/test-reviewer")
-        self.assertEqual(receipt["role"], "reviewer")
-        self.assertEqual(receipt["observed_cwd"], "unverified")
-
-        listed = self.invoke("tui-child-dispatch-receipts", str(self.target), "--run-id", run_id)
-        self.assertEqual(listed.returncode, 0, listed.stderr)
-        self.assertEqual(json.loads(listed.stdout)["receipts"], [receipt])
-
-    def test_tui_generated_dispatch_receipt_rejects_a_changed_submitted_prompt(self) -> None:
-        artifact = self.target / "AGENTS.md"
-        artifact.write_text("# rules\n", encoding="utf-8")
-        created = self.invoke(
-            "batch-create", str(self.target), "--expected-inventory-hash", self.current_inventory_hash(),
-        )
-        self.assertEqual(created.returncode, 0, created.stderr)
-        run_id = str(json.loads(created.stdout)["batch"]["items"][0]["child_run_id"])
-        scratch = self.create_tui_scratch(run_id)
-        inline = self.invoke(
-            "tui-inline-handoff", str(self.target), "--run-id", run_id, "--role", "reviewer",
-        )
-        self.assertEqual(inline.returncode, 0, inline.stderr)
-        submitted_prompt = scratch / "submitted-reviewer-prompt.txt"
-        submitted_prompt.write_text(
-            json.loads(inline.stdout)["inline_child_handoff"]["prompt"] + " ", encoding="utf-8",
-        )
-
-        rejected = self.invoke(
-            "tui-record-generated-dispatch-receipt", str(self.target), "--run-id", run_id,
-            "--role", "reviewer", "--child-thread-id", "/root/test-reviewer",
-            "--submitted-prompt-file", str(submitted_prompt), "--transient-root", str(scratch),
-        )
-
-        self.assertEqual(rejected.returncode, 2)
-        self.assertIn("does not match generated bootstrap", rejected.stderr)
-        listed = self.invoke("tui-child-dispatch-receipts", str(self.target), "--run-id", run_id)
-        self.assertEqual(listed.returncode, 0, listed.stderr)
-        self.assertEqual(json.loads(listed.stdout)["receipts"], [])
-
-    def test_tui_dispatch_receipts_allow_a_fresh_child_for_the_same_role_after_a_failed_attempt(self) -> None:
-        artifact = self.target / "AGENTS.md"
-        artifact.write_text("# rules\n", encoding="utf-8")
-        created = self.invoke(
-            "batch-create", str(self.target), "--expected-inventory-hash", self.current_inventory_hash(),
-        )
-        run_id = str(json.loads(created.stdout)["batch"]["items"][0]["child_run_id"])
-        scratch = self.create_tui_scratch(run_id)
-        inline = self.invoke(
-            "tui-inline-handoff", str(self.target), "--run-id", run_id, "--role", "reviewer",
-        )
-        self.assertEqual(inline.returncode, 0, inline.stderr)
-        prompt_file = scratch / "submitted-reviewer-prompt.txt"
-        prompt_file.write_text(
-            json.loads(inline.stdout)["inline_child_handoff"]["prompt"], encoding="utf-8",
-        )
-        receipts = []
-        for child_id in ("/root/first-reviewer", "/root/fresh-reviewer"):
-            recorded = self.invoke(
-                "tui-record-generated-dispatch-receipt", str(self.target), "--run-id", run_id,
-                "--role", "reviewer", "--child-thread-id", child_id,
-                "--submitted-prompt-file", str(prompt_file), "--transient-root", str(scratch),
-            )
-            self.assertEqual(recorded.returncode, 0, recorded.stderr)
-            receipts.append(json.loads(recorded.stdout)["receipt"])
-        listed = self.invoke("tui-child-dispatch-receipts", str(self.target), "--run-id", run_id)
-        self.assertEqual(listed.returncode, 0, listed.stderr)
-        self.assertEqual(json.loads(listed.stdout)["receipts"], receipts)
-
-    def test_tui_does_not_expose_a_manual_dispatch_receipt_command(self) -> None:
-        help_result = self.invoke("--help")
-        self.assertEqual(help_result.returncode, 0, help_result.stderr)
-        self.assertNotIn("tui-record-child-dispatch-receipt", help_result.stdout)
-
-    def test_tui_dispatch_failure_blocks_without_retaining_host_error_text(self) -> None:
-        artifact = self.target / "AGENTS.md"
-        artifact.write_text("# rules\n", encoding="utf-8")
-        created = self.invoke(
-            "batch-create", str(self.target), "--expected-inventory-hash", self.current_inventory_hash(),
-        )
-        self.assertEqual(created.returncode, 0, created.stderr)
-        run_id = str(json.loads(created.stdout)["batch"]["items"][0]["child_run_id"])
-        scratch = self.create_tui_scratch(run_id)
-        failure = {
-            "receipt_schema": "tui-child-dispatch-failure/v1",
-            "role": "reviewer",
-            "contract_sha256": "a" * 64,
-            "handoff_sha256": "b" * 64,
-            "prompt_sha256": "c" * 64,
-            "prompt_utf8_bytes": 4_467,
-            "reason_code": "host-rejected",
-        }
-        failure_path = scratch / "reviewer-dispatch-failure.json"
-        failure_path.write_text(json.dumps(failure), encoding="utf-8")
-        recorded = self.invoke(
-            "tui-record-child-dispatch-failure", str(self.target), "--run-id", run_id,
-            "--failure-file", str(failure_path), "--transient-root", str(scratch),
-        )
-        self.assertEqual(recorded.returncode, 0, recorded.stderr)
-        self.assertEqual(json.loads(recorded.stdout)["state"], "BLOCKED")
-        events = StateStore(self.state_root / "state.db").list_events(run_id)
-        event = next(item for item in events if item["event_type"] == "tui-child-dispatch-failure")
-        self.assertEqual(event["payload"], failure)
-        self.assertNotIn("error", event["payload"])
-
-    def test_tui_output_failure_blocks_without_retaining_child_output(self) -> None:
-        artifact = self.target / "AGENTS.md"
-        artifact.write_text("# rules\n", encoding="utf-8")
-        created = self.invoke(
-            "batch-create", str(self.target), "--expected-inventory-hash", self.current_inventory_hash(),
-        )
-        self.assertEqual(created.returncode, 0, created.stderr)
-        run_id = str(json.loads(created.stdout)["batch"]["items"][0]["child_run_id"])
-        scratch = self.create_tui_scratch(run_id)
-        failure = {
-            "receipt_schema": "tui-child-output-failure/v1",
-            "role": "proposer",
-            "output_sha256": "d" * 64,
-            "reason_code": "schema-invalid",
-        }
-        failure_path = scratch / "proposer-output-failure.json"
-        failure_path.write_text(json.dumps(failure), encoding="utf-8")
-        recorded = self.invoke(
-            "tui-record-child-output-failure", str(self.target), "--run-id", run_id,
-            "--failure-file", str(failure_path), "--transient-root", str(scratch),
-        )
-        self.assertEqual(recorded.returncode, 0, recorded.stderr)
-        self.assertEqual(json.loads(recorded.stdout)["state"], "BLOCKED")
-        events = StateStore(self.state_root / "state.db").list_events(run_id)
-        event = next(item for item in events if item["event_type"] == "tui-child-output-failure")
-        self.assertEqual(event["payload"], failure)
-        self.assertNotIn("raw_output", event["payload"])
-
-    def test_tui_assessment_commands_compose_v6_without_writing_the_ledger(self) -> None:
-        artifact = self.target / "AGENTS.md"
-        artifact.write_text("# rules\n", encoding="utf-8")
-        created = self.invoke(
-            "batch-create", str(self.target), "--expected-inventory-hash", self.current_inventory_hash(),
-        )
-        self.assertEqual(created.returncode, 0, created.stderr)
-        item = json.loads(created.stdout)["batch"]["items"][0]
-        run_id = str(item["child_run_id"])
-        reviewed = self.review(
-            run_id, self.write_review_result(), observed_snapshot=str(item["snapshot_hash"]),
-        )
-        self.assertEqual(reviewed.returncode, 0, reviewed.stderr)
-        handoff = json.loads(self.invoke("tui-proposal-handoff", str(self.target), "--run-id", run_id).stdout)[
-            "proposal_handoff"
-        ]
-        fixture = json.loads((ROOT / "fixtures/v6/patch-proposal-result.json").read_text(encoding="utf-8"))
-        draft = {
-            "schema_version": "proposal-draft/v2",
-            "phase_name": "proposal-draft",
-            "proposer_id": "fixture-proposer",
-            "summary": fixture["summary"],
-            "base_snapshot_hash": handoff["snapshot_hash"],
-            "review_artifact_id": handoff["review_artifact_id"],
-            "no_target_write_attestation": True,
-            "proposals": [{key: value for key, value in fixture["proposals"][0].items() if key != "assessment"}],
-        }
-        draft["proposals"][0]["finding_id"] = handoff["open_finding_ids"][0]
-        draft["proposals"][0]["causal_evidence_refs"] = [handoff["review_artifact_id"]]
-        draft["proposals"][0].pop("unified_diff")
-        draft["proposals"][0]["target_reference"] = handoff["artifact_relative_path"]
-        draft["proposals"][0]["exact_old_text"] = handoff["artifact_model_view"]
-        draft["proposals"][0]["replacement_text"] = handoff["artifact_model_view"] + "# replacement\n"
-        scratch = self.create_tui_scratch(run_id)
-        draft_file = scratch / "proposal-draft.json"
-        draft_file.write_text(json.dumps(draft), encoding="utf-8")
-        before_artifacts = StateStore(self.state_root / "state.db").list_artifacts(run_id)
-
-        assessment_handoff = self.invoke(
-            "tui-proposal-draft-handoff", str(self.target), "--run-id", run_id,
-            "--proposal-draft-file", str(draft_file), "--transient-root", str(scratch),
-        )
-
-        self.assertEqual(assessment_handoff.returncode, 0, assessment_handoff.stderr)
-        rendered_handoff = json.loads(assessment_handoff.stdout)["proposal_assessment_handoff"]
-        self.assertIn("unified_diff", rendered_handoff["proposal_draft"]["proposals"][0])
-        self.assertIn("exact_old_text", rendered_handoff["proposal_draft"]["proposals"][0])
-        self.assertEqual(rendered_handoff["artifact_model_view"], "# rules\n")
-        self.assertEqual(StateStore(self.state_root / "state.db").list_artifacts(run_id), before_artifacts)
-        assessment = {
-            "schema_version": "proposal-assessment/v1",
-            "phase_name": "proposal-assessment",
-            "assessor_id": "fixture-independent-assessor",
-            "draft_sha256": rendered_handoff["draft_sha256"],
-            "base_snapshot_hash": handoff["snapshot_hash"],
-            "review_artifact_id": handoff["review_artifact_id"],
-            "assessments": [{
-                "finding_id": handoff["open_finding_ids"][0],
-                **fixture["proposals"][0]["assessment"],
-            }],
-        }
-        assessment["assessments"][0]["assessor_id"] = "fixture-independent-assessor"
-        assessment["assessments"][0]["evidence_refs"] = [handoff["review_artifact_id"]]
-        assessment_file = scratch / "proposal-assessment.json"
-        assessment_file.write_text(json.dumps(assessment), encoding="utf-8")
-
-        composed = self.invoke(
-            "tui-compose-assessed-proposal", str(self.target), "--run-id", run_id,
-            "--proposal-draft-file", str(draft_file), "--proposal-assessment-file", str(assessment_file),
-            "--transient-root", str(scratch),
-        )
-
-        self.assertEqual(composed.returncode, 0, composed.stderr)
-        final = json.loads(composed.stdout)["proposal_result"]
-        self.assertEqual(final["schema_version"], "6.0")
-        self.assertEqual(final["proposals"][0]["assessment"]["assessor_id"], "fixture-independent-assessor")
-        self.assertEqual(StateStore(self.state_root / "state.db").list_artifacts(run_id), before_artifacts)
-        assessment["assessor_id"] = "fixture-proposer"
-        assessment["assessments"][0]["assessor_id"] = "fixture-proposer"
-        assessment_file.write_text(json.dumps(assessment), encoding="utf-8")
-        rejected = self.invoke(
-            "tui-compose-assessed-proposal", str(self.target), "--run-id", run_id,
-            "--proposal-draft-file", str(draft_file), "--proposal-assessment-file", str(assessment_file),
-            "--transient-root", str(scratch),
-        )
-        self.assertEqual(rejected.returncode, 2)
-        self.assertIn("distinct from proposer", rejected.stderr)
-        self.assertEqual(StateStore(self.state_root / "state.db").list_artifacts(run_id), before_artifacts)
-
-    def test_tui_child_handoff_files_must_stay_in_the_private_transient_root(self) -> None:
-        artifact = self.target / "AGENTS.md"
-        artifact.write_text("# rules\n", encoding="utf-8")
-        created = self.invoke(
-            "batch-create", str(self.target), "--expected-inventory-hash", self.current_inventory_hash(),
-        )
-        self.assertEqual(created.returncode, 0, created.stderr)
-        item = json.loads(created.stdout)["batch"]["items"][0]
-        run_id = str(item["child_run_id"])
-        snapshot = str(item["snapshot_hash"])
-        scratch = self.create_tui_scratch(run_id)
-
-        target_review = self.target / ".reviewer-output.json"
-        target_review.write_text(self.write_review_result().read_text(encoding="utf-8"), encoding="utf-8")
-        rejected_review = self.invoke(
-            "tui-record-review", str(self.target), "--run-id", run_id,
-            "--review-result-file", str(target_review), "--transient-root", str(scratch),
-            "--observed-snapshot-hash", snapshot, "--redaction-status", "caller-attested-redacted",
-        )
-        self.assertEqual(rejected_review.returncode, 2)
-        self.assertIn("inside the run-scoped TUI transient root", rejected_review.stderr)
-
-        review_file = scratch / "review-result.json"
-        review_file.write_text(target_review.read_text(encoding="utf-8"), encoding="utf-8")
-        accepted_review = self.invoke(
-            "tui-record-review", str(self.target), "--run-id", run_id,
-            "--review-result-file", str(review_file), "--transient-root", str(scratch),
-            "--observed-snapshot-hash", snapshot, "--redaction-status", "caller-attested-redacted",
-        )
-        self.assertEqual(accepted_review.returncode, 0, accepted_review.stderr)
-        handoff = json.loads(
-            self.invoke("tui-proposal-handoff", str(self.target), "--run-id", run_id).stdout
-        )["proposal_handoff"]
-        fixture = json.loads((ROOT / "fixtures/v6/patch-proposal-result.json").read_text(encoding="utf-8"))
-        draft = {
-            "schema_version": "proposal-draft/v2",
-            "phase_name": "proposal-draft",
-            "proposer_id": "fixture-proposer",
-            "summary": fixture["summary"],
-            "base_snapshot_hash": handoff["snapshot_hash"],
-            "review_artifact_id": handoff["review_artifact_id"],
-            "no_target_write_attestation": True,
-            "proposals": [{key: value for key, value in fixture["proposals"][0].items() if key != "assessment"}],
-        }
-        draft["proposals"][0]["finding_id"] = handoff["open_finding_ids"][0]
-        draft["proposals"][0]["causal_evidence_refs"] = [handoff["review_artifact_id"]]
-        draft["proposals"][0].pop("unified_diff")
-        draft["proposals"][0]["target_reference"] = handoff["artifact_relative_path"]
-        draft["proposals"][0]["exact_old_text"] = handoff["artifact_model_view"]
-        draft["proposals"][0]["replacement_text"] = handoff["artifact_model_view"] + "# replacement\n"
-        target_draft = self.target / ".proposal-draft.json"
-        target_draft.write_text(json.dumps(draft), encoding="utf-8")
-        rejected_draft = self.invoke(
-            "tui-proposal-draft-handoff", str(self.target), "--run-id", run_id,
-            "--proposal-draft-file", str(target_draft), "--transient-root", str(scratch),
-        )
-        self.assertEqual(rejected_draft.returncode, 2)
-        self.assertIn("inside the run-scoped TUI transient root", rejected_draft.stderr)
-
-        draft_file = scratch / "proposal-draft.json"
-        draft_file.write_text(json.dumps(draft), encoding="utf-8")
-        assessment_handoff = json.loads(self.invoke(
-            "tui-proposal-draft-handoff", str(self.target), "--run-id", run_id,
-            "--proposal-draft-file", str(draft_file), "--transient-root", str(scratch),
-        ).stdout)["proposal_assessment_handoff"]
-        assessment = {
-            "schema_version": "proposal-assessment/v1",
-            "phase_name": "proposal-assessment",
-            "assessor_id": "fixture-independent-assessor",
-            "draft_sha256": assessment_handoff["draft_sha256"],
-            "base_snapshot_hash": handoff["snapshot_hash"],
-            "review_artifact_id": handoff["review_artifact_id"],
-            "assessments": [{
-                "finding_id": handoff["open_finding_ids"][0],
-                **fixture["proposals"][0]["assessment"],
-                "assessor_id": "fixture-independent-assessor",
-                "evidence_refs": [handoff["review_artifact_id"]],
-            }],
-        }
-        target_assessment = self.target / ".proposal-assessment.json"
-        target_assessment.write_text(json.dumps(assessment), encoding="utf-8")
-        rejected_assessment = self.invoke(
-            "tui-compose-assessed-proposal", str(self.target), "--run-id", run_id,
-            "--proposal-draft-file", str(draft_file), "--proposal-assessment-file", str(target_assessment),
-            "--transient-root", str(scratch),
-        )
-        self.assertEqual(rejected_assessment.returncode, 2)
-        self.assertIn("inside the run-scoped TUI transient root", rejected_assessment.stderr)
-
-        cleanup = self.invoke(
-            "tui-cleanup-transient-root", str(self.target), "--run-id", run_id,
-            "--transient-root", str(scratch),
-        )
-        self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
-        self.assertFalse(scratch.exists())
 
     def test_batch_create_requires_a_confirmed_inventory_hash_before_initializing_a_ledger(self) -> None:
         (self.target / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
@@ -848,8 +433,9 @@ class RefineCommandTests(unittest.TestCase):
         self.assertEqual(first_preview["actions"], [{"action": "purge-run", "run_id": first_child}])
         report_dir = self.state_root / "reports"
         report_dir.mkdir(mode=0o700)
-        report_path = report_dir / f"{batch['batch_id']}.md"
-        report_path.write_text("accepted report content", encoding="utf-8")
+        report_paths = [report_dir / f"{batch['batch_id']}.{role}.md" for role in ("review", "proposal", "assessment")]
+        for report_path in report_paths:
+            report_path.write_text("accepted report content", encoding="utf-8")
         first_sweep = self.invoke(
             "retention-sweep",
             "--confirm-plan-hash",
@@ -861,7 +447,7 @@ class RefineCommandTests(unittest.TestCase):
         first_sweep_result = json.loads(first_sweep.stdout)
         self.assertEqual(first_sweep_result["actions"], first_preview["actions"])
         self.assertEqual(first_sweep_result["removed_report_batch_ids"], [batch["batch_id"]])
-        self.assertFalse(report_path.exists())
+        self.assertFalse(any(path.exists() for path in report_paths))
 
         partial_status = self.invoke("batch-status", "--batch-id", batch["batch_id"])
         self.assertEqual(partial_status.returncode, 0, partial_status.stderr)

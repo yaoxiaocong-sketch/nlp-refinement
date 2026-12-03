@@ -1,31 +1,33 @@
-"""Foreground entry point for the host-owned NLP-refinement controller."""
+"""Foreground terminal and TUI entry point for batch review."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 import secrets
 import sys
-import tempfile
-import threading
+import sqlite3
 from typing import Any
 
-from nlp_refinement.app_server_transport import CodexAppServerTransport
+from nlp_refinement.batch_workflow import run_batch
+from nlp_refinement.codex_exec import TurnError
+from nlp_refinement.reports import reports
 from nlp_refinement.artifact_inventory import scan_artifact_inventory
-from nlp_refinement.controller import ControllerInputError, ControllerRunner, HostTransportError, resolve_target_root
-from nlp_refinement.controller_journal import ControllerAlreadyRunning, ControllerJournal
-from nlp_refinement.refine import now_epoch, project_identity, project_key
-from nlp_refinement.state_store import FINAL_STATES, LEDGER_SCHEMA_VERSION, StateStore
+from nlp_refinement.controller_lock import ControllerAlreadyRunning, exclusive
+from nlp_refinement.refine import default_state_root, now_epoch, project_identity, project_key
+from nlp_refinement.state_store import LEDGER_SCHEMA_VERSION, StateStore, StateStoreError
 from nlp_refinement.tui_workflow import find_resumable_batches, workflow_disposition
 from nlp_refinement.version import CLI_VERSION
 
 
-CONTROLLER_INTERFACE = "nlp-refinement-foreground-controller/v1"
-CONTROLLER_SUBCOMMANDS = ("runtime-identity", "start", "resume", "status", "probe")
+class ControllerInputError(ValueError):
+    pass
+
+
+CONTROLLER_INTERFACE = "nlp-refinement-batch-codex-exec/v1"
+CONTROLLER_SUBCOMMANDS = ("runtime-identity", "start", "resume", "status", "reports")
 OUTPUT_MODES = ("jsonl", "tui-final")
-_OUTPUT_LOCK = threading.Lock()
 
 
 def _controller_identity() -> dict[str, Any]:
@@ -49,16 +51,11 @@ def _controller_identity() -> dict[str, Any]:
 
 
 def default_controller_state_root() -> Path:
-    configured = os.environ.get("NLP_REFINEMENT_CONTROLLER_STATE_ROOT")
-    return Path(configured).expanduser() if configured else Path("~/.codex/nlp-refinement-controller").expanduser()
+    return default_state_root()
 
 
 def _output(value: dict[str, Any]) -> None:
-    # Heartbeats are emitted from the single in-flight child monitor thread.
-    # Serialize complete JSONL records so an interactive reader never sees a
-    # concatenated or partial pair of records.
-    with _OUTPUT_LOCK:
-        print(json.dumps(value, sort_keys=True, ensure_ascii=False), flush=True)
+    print(json.dumps(value, sort_keys=True, ensure_ascii=False), flush=True)
 
 
 def _progress(*, event: str, batch_id: str, run_id: str | None = None, role: str | None = None) -> None:
@@ -98,7 +95,6 @@ def _observe_restricted(store: StateStore, root: Path, inventory: dict[str, Any]
 
 def _create_batch(store: StateStore, root: Path) -> dict[str, Any]:
     inventory = scan_artifact_inventory(root)
-    store.initialize()
     _observe_restricted(store, root, inventory)
     selected = list(inventory["auto"])
     if not selected:
@@ -131,6 +127,8 @@ def _create_batch(store: StateStore, root: Path) -> dict[str, Any]:
             },
             str(candidate["relative_path"]),
         ))
+    if scan_artifact_inventory(root)["inventory_hash"] != inventory["inventory_hash"]:
+        raise ControllerInputError("INVENTORY_STALE")
     batch = store.create_batch_with_ready_children(
         {"batch_id": batch_id, "project_key": key, "inventory_hash": inventory["inventory_hash"]},
         children,
@@ -146,68 +144,6 @@ def _resumable_batch(store: StateStore, root: Path) -> dict[str, Any] | None:
     if len(batch_ids) > 1:
         raise ControllerInputError("MULTIPLE_RESUMABLE_BATCHES")
     return None
-
-
-def _launch_receipt(
-    *, store: StateStore, root: Path, app_server: dict[str, Any],
-) -> dict[str, Any]:
-    """Return local launch facts without adding paths to a child handoff or ledger."""
-    return {
-        "schema_version": "nlp-refinement-controller-launch-receipt/v1",
-        "controller_interface": CONTROLLER_INTERFACE,
-        "target_root": str(root),
-        "state_root": str(store.database_path.parent.resolve()),
-        "app_server": {
-            "connected": app_server.get("connected") is True,
-        },
-    }
-
-
-def _run_controller(
-    store: StateStore, root: Path, batch_id: str, *, emit_progress: bool,
-) -> dict[str, Any]:
-    journal = ControllerJournal(store.database_path.parent / "controller.db")
-    with journal.exclusive():
-        # Any former process can no longer hold the advisory file lock.  Its
-        # in-flight host turns are never trusted after a restart; the ledger
-        # remains at the last accepted phase and receives a fresh child.
-        abandoned_attempt_ids = journal.abandon_inflight_for_batch(batch_id)
-        batch = store.get_batch(batch_id)
-        session_id = journal.start_session(
-            batch_id=batch_id,
-            project_key=str(batch["project_key"]),
-        )
-        transport = CodexAppServerTransport()
-        try:
-            if emit_progress:
-                _progress(event="app-server-connecting", batch_id=batch_id)
-            app_server = transport.connect()
-            if emit_progress:
-                _progress(event="app-server-connected", batch_id=batch_id)
-            result = ControllerRunner(
-                store,
-                transport,
-                target_root=root,
-                journal=journal,
-                session_id=session_id,
-                progress=(
-                    (lambda event: _progress(
-                        event=str(event["event"]), batch_id=batch_id,
-                        run_id=str(event["run_id"]), role=str(event["role"]),
-                    ))
-                    if emit_progress else None
-                ),
-            ).run_batch(batch_id)
-            return {
-                **result,
-                "controller_session_id": session_id,
-                "abandoned_prior_attempt_ids": abandoned_attempt_ids,
-                "launch_receipt": _launch_receipt(
-                    store=store, root=root, app_server=app_server,
-                ),
-            }
-        finally:
-            transport.close()
 
 
 def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]:
@@ -244,6 +180,10 @@ def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]
         for candidate in proposal_result.get("proposals", [])
         if isinstance(candidate, dict)
     }
+    locations = store.phase_record(run_id, "reviewer") or {}
+    draft = store.phase_record(run_id, "proposer")
+    independent = store.phase_record(run_id, "proposal-assessor")
+    edits = {p["finding_id"]: p for p in (draft or {}).get("proposals", [])}
     rendered_findings: list[dict[str, Any]] = []
     for finding in findings:
         source = review_by_fingerprint.get(str(finding["fingerprint"]), {})
@@ -254,9 +194,12 @@ def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]
             "severity": finding["origin_severity"],
             "gate": finding["effective_gate"],
             "status": finding["status"],
+            "evidence_line": locations.get(finding["fingerprint"]),
             "statement": source.get("statement"),
             "evidence": source.get("evidence"),
             "recommendation": source.get("recommendation"),
+            "suggested_edit": edits.get(finding["finding_id"]),
+            "assessment_reason": (independent or {}).get("reasons", {}).get(finding["finding_id"]),
             "proposal": None if proposed is None else {
                 "rationale": proposed.get("rationale"),
                 "unified_diff": proposed.get("unified_diff"),
@@ -273,6 +216,9 @@ def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]
         "relative_path": item["relative_path"],
         "run_id": run_id,
         "disposition": disposition,
+        "snapshot_hash": item["snapshot_hash"],
+        "evidence_lines": locations,
+        "records": {"review": review_result or None, "proposal": draft, "assessment": independent},
         "review": {
             "artifact_id": None if review is None else review["artifact_id"],
             "summary": review_result.get("summary"),
@@ -286,84 +232,6 @@ def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]
     }
 
 
-def _render_report(batch_id: str, summaries: list[dict[str, Any]]) -> str:
-    lines = [
-        "# NLP-refinement human-only report",
-        "",
-        f"Batch: `{batch_id}`",
-        "",
-        "No target file was modified, no proposal was applied, and no proposal was tested.",
-        "",
-    ]
-    for item in summaries:
-        lines.extend([f"## `{item['relative_path']}`", "", f"Disposition: `{item['disposition']}`", ""])
-        review = item["review"]
-        lines.extend(["### Review", "", str(review["summary"] or "No accepted review."), ""])
-        for finding in item["findings"]:
-            lines.extend([
-                f"### {finding['finding_id']} ({finding['severity']}, {finding['gate']})",
-                "",
-                f"Statement: {finding['statement'] or 'Unavailable from accepted review.'}",
-                "",
-                f"Evidence: {finding['evidence'] or 'Unavailable from accepted review.'}",
-                "",
-                f"Recommendation: {finding['recommendation'] or 'Unavailable from accepted review.'}",
-                "",
-            ])
-            proposal = finding["proposal"]
-            if proposal is not None:
-                lines.extend([
-                    "#### Human-only proposal", "", f"Rationale: {proposal['rationale']}", "",
-                    f"Assessment: {proposal['assessment_recommendation']}", "",
-                    f"Runtime effectiveness: {proposal['runtime_effectiveness']}", "",
-                    f"Verification plan: {proposal['verification_plan']}", "",
-                    f"Regression plan: {proposal['regression_plan']}", "",
-                    f"Known risks: {proposal['known_risks']}", "",
-                    f"Not yet verified: {proposal['claims_not_yet_verified']}", "",
-                    "```diff", str(proposal["unified_diff"] or ""), "```", "",
-                ])
-    return "\n".join(lines)
-
-
-def _write_report(store: StateStore, batch_id: str, summaries: list[dict[str, Any]]) -> Path:
-    report_dir = store.database_path.parent / "reports"
-    if report_dir.is_symlink() or (report_dir.exists() and not report_dir.is_dir()):
-        raise ControllerInputError("REPORT_DIRECTORY_INVALID")
-    report_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if report_dir.is_symlink() or not report_dir.is_dir():
-        raise ControllerInputError("REPORT_DIRECTORY_INVALID")
-    report_dir.chmod(0o700)
-    destination = report_dir / f"{batch_id}.md"
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=report_dir, prefix=f".{batch_id}.", delete=False,
-    ) as handle:
-        temporary = Path(handle.name)
-        handle.write(_render_report(batch_id, summaries))
-        handle.flush()
-        os.fsync(handle.fileno())
-    try:
-        temporary.chmod(0o600)
-        os.replace(temporary, destination)
-        destination.chmod(0o600)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
-    return destination
-
-
-def _tui_terminal_result(store: StateStore, result: dict[str, Any]) -> dict[str, Any]:
-    batch_id = str(result["batch_id"])
-    batch = store.get_batch(batch_id)
-    summaries = _batch_summaries(store, batch)
-    report_path = _write_report(store, batch_id, summaries)
-    return {
-        **result,
-        "output_mode": "tui-final",
-        "artifact_summaries": summaries,
-        "report_path": str(report_path),
-    }
-
-
 def _batch_summaries(store: StateStore, batch: dict[str, Any]) -> list[dict[str, Any]]:
     return [
         _artifact_summary(store, dict(item))
@@ -372,26 +240,26 @@ def _batch_summaries(store: StateStore, batch: dict[str, Any]) -> list[dict[str,
     ]
 
 
-def _status_batches(store: StateStore, root: Path) -> list[dict[str, Any]]:
-    identity, _ = project_identity(root, None)
-    rendered: list[dict[str, Any]] = []
-    for batch in store.list_batches_for_project(project_key(identity)):
-        report_path = store.database_path.parent / "reports" / f"{batch['batch_id']}.md"
-        summaries = _batch_summaries(store, batch)
-        dispositions = {str(summary["disposition"]) for summary in summaries}
-        workflow_status = (
-            "PARTIAL" if "BLOCKED" in dispositions or "SNAPSHOT_STALE" in dispositions
-            else "RUNNING" if dispositions & {"NEEDS_REVIEW", "NEEDS_PROPOSAL"}
-            else "COMPLETE"
-        )
-        rendered.append({
-            "batch_id": batch["batch_id"],
-            "status": batch["status"],
-            "workflow_status": workflow_status,
-            "artifact_summaries": summaries,
-            "report_path": str(report_path) if report_path.is_file() and not report_path.is_symlink() else None,
-        })
-    return rendered
+def batch_view(store, batch, *, write=False):
+    with store.phase_transaction(read_only=not write):
+        return _batch_view(store, store.get_batch(batch["batch_id"]), write)
+
+
+def _batch_view(store, batch, write):
+    summaries = _batch_summaries(store, batch)
+    dispositions = {item["disposition"] for item in summaries}
+    events = store.list_batch_events(batch["batch_id"])
+    last = events[-1] if events else {}
+    status = "COMPLETE"
+    if dispositions & {"BLOCKED", "SNAPSHOT_STALE", "STALE"} or last.get("event_type") == "phase-rejected":
+        status = "PARTIAL"
+    elif dispositions & {"NEEDS_REVIEW", "NEEDS_PROPOSAL"}:
+        status = "RUNNING"
+    links = reports(store.database_path.parent, batch["batch_id"], summaries, write=write)
+    for summary in summaries:
+        del summary["records"]
+    return {"batch_id": batch["batch_id"], "status": batch["status"], "workflow_status": status,
+            "artifact_summaries": summaries, "reports": links, "last_event": last}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -403,71 +271,83 @@ def build_parser() -> argparse.ArgumentParser:
     start = commands.add_parser("start", help="create and drain a Batch for the invocation cwd")
     start.add_argument("--output", choices=OUTPUT_MODES, default="jsonl")
     resume = commands.add_parser("resume", help="drain the one resumable Batch for the invocation cwd")
+    resume.add_argument("batch_id", nargs="?")
     resume.add_argument("--output", choices=OUTPUT_MODES, default="jsonl")
-    commands.add_parser("status", help="show resumable Batch status for the invocation cwd")
-    commands.add_parser("probe", help="run a disposable app-server capability probe")
+    commands.add_parser("status", help="show batch status for the invocation cwd").add_argument("batch_id", nargs="?")
+    commands.add_parser("reports", help="export accepted records for a batch in this project").add_argument("batch_id")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.command == "runtime-identity":
-        try:
-            _output({"command": "runtime-identity", **_controller_identity()})
-            return 0
-        except ControllerInputError as error:
-            print(f"error: {error}", file=sys.stderr)
-            return 2
-    store = StateStore(args.state_root / "state.db")
     try:
-        if args.command == "probe":
-            transport = CodexAppServerTransport()
-            try:
-                _output({"command": "probe", **transport.probe(), "no_target_write_attestation": True})
-            finally:
-                transport.close()
+        if args.command == "runtime-identity":
+            _output({"command": args.command, **_controller_identity()})
             return 0
-        root = resolve_target_root()
+        root = Path.cwd().resolve(strict=True)
+        state = args.state_root.expanduser().resolve()
+        if state.is_relative_to(root) or root.is_relative_to(state):
+            raise ControllerInputError("TARGET_AND_STATE_MUST_BE_DISJOINT")
+        store = StateStore(state / "state.db")
+        if store.database_path.is_symlink():
+            raise ControllerInputError("STATE_DB_SYMLINK")
+        if args.command == "status" and not store.database_path.exists():
+            _output({"command": "status", "batches": [], "no_target_write_attestation": True})
+            return 0
+        if args.command == "resume" and not store.database_path.exists():
+            _output({"command": "resume", "disposition": "NO_RESUMABLE_BATCH"})
+            return 0
+        identity, _ = project_identity(root, None)
         if args.command == "status":
-            if not (args.state_root / "state.db").exists():
-                _output({"command": "status", "batches": [], "no_target_write_attestation": True})
-                return 0
-            _output({
-                "command": "status",
-                "batches": _status_batches(store, root),
-                "no_target_write_attestation": True,
-            })
+            store.verify_batch_schema()
+            batches = store.list_batches_for_project(project_key(identity))
+            if args.batch_id:
+                batches = [b for b in batches if b["batch_id"] == args.batch_id]
+            _output({"command": "status", "batches": [batch_view(store, b) for b in batches],
+                     "no_target_write_attestation": True})
             return 0
-        if args.command == "start":
-            if (args.state_root / "state.db").exists() and _resumable_batch(store, root) is not None:
-                _output({"command": "start", "disposition": "RESUME_REQUIRED", "no_target_write_attestation": True})
-                return 2
-            prepared = _create_batch(store, root)
-            if prepared["disposition"] != "BATCH_CREATED":
-                _output({"command": "start", **prepared, "no_target_write_attestation": True})
+        with exclusive(state):
+            if args.command == "reports":
+                store.verify_batch_schema()
+                batch = store.get_batch(args.batch_id)
+                if batch["project_key"] != project_key(identity):
+                    raise ControllerInputError("PROJECT_MISMATCH")
+                _output(batch_view(store, batch, write=True))
                 return 0
-            batch_id = str(prepared["batch"]["batch_id"])
-        else:
-            if not (args.state_root / "state.db").exists():
-                _output({"command": "resume", "disposition": "NO_RESUMABLE_BATCH", "no_target_write_attestation": True})
+            store.initialize()
+            if args.command == "resume" and args.batch_id:
+                candidates = find_resumable_batches(store, root)
+                batch = store.get_batch(args.batch_id) if args.batch_id in candidates else None
+            else:
+                batch = _resumable_batch(store, root)
+            restricted = []
+            if args.command == "start":
+                if batch:
+                    raise ControllerInputError("RESUME_REQUIRED")
+                prepared = _create_batch(store, root)
+                if prepared["disposition"] != "BATCH_CREATED":
+                    _output(prepared)
+                    return 0
+                batch = prepared["batch"]
+                restricted = prepared["restricted"]
+            elif not batch:
+                _output({"command": "resume", "disposition": "NO_RESUMABLE_BATCH"})
                 return 0
-            batch = _resumable_batch(store, root)
-            if batch is None:
-                _output({"command": "resume", "disposition": "NO_RESUMABLE_BATCH", "no_target_write_attestation": True})
-                return 0
-            batch_id = str(batch["batch_id"])
-        output_mode = str(args.output)
-        if output_mode == "jsonl":
-            _progress(event="controller-started", batch_id=batch_id)
-        result = _run_controller(store, root, batch_id, emit_progress=output_mode == "jsonl")
-        terminal = _tui_terminal_result(store, result) if output_mode == "tui-final" else result
-        _output({"command": args.command, **terminal})
-        return 0
-    except (ControllerInputError, ControllerAlreadyRunning) as error:
+            batch_id = batch["batch_id"]
+            def progress(role):
+                if args.output == "jsonl":
+                    _progress(event="phase-dispatch", batch_id=batch_id, role=role)
+            try:
+                result = run_batch(store, root, batch_id, progress)
+                code = 0
+            except TurnError as error:
+                result = {"controller_status": "PARTIAL", "diagnostic": str(error)}
+                code = 2
+            _output({"command": args.command, **result, **batch_view(store, store.get_batch(batch_id), write=True),
+                     "restricted": restricted, "output_mode": args.output, "no_target_write_attestation": True})
+            return code
+    except (ValueError, KeyError, ControllerAlreadyRunning, StateStoreError, OSError, sqlite3.Error) as error:
         _output({"command": args.command, "disposition": str(error), "no_target_write_attestation": True})
-        return 2
-    except HostTransportError as error:
-        _output({"command": args.command, "disposition": str(error).upper().replace("-", "_"), "no_target_write_attestation": True})
         return 2
 
 

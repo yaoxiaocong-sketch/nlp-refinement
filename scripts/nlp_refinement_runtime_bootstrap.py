@@ -31,34 +31,23 @@ REQUIRED_COMMANDS = (
     "nlp-refinement-controller",
 )
 MAX_RELEASE_MANIFEST_BYTES = 64 * 1024
-TUI_NATIVE_INTERFACE = "nlp-refinement-tui-native/v1"
+TUI_NATIVE_INTERFACE = "nlp-refinement-batch-protocol/v1"
 TUI_NATIVE_SUBCOMMANDS = (
     "runtime-identity",
+    "runtime-resolve",
     "scan",
     "policy-observe",
     "capability-review",
     "batch-create",
-    "tui-resume-locators",
+    "batch-status",
+    "batch-events",
+    "status",
     "resume",
-    "tui-resume-candidates",
-    "tui-workflow-disposition",
-    "tui-review-handoff",
-    "tui-proposal-handoff",
-    "tui-proposal-draft-handoff",
-    "tui-compose-assessed-proposal",
-    "tui-create-transient-root",
-    "tui-record-review",
-    "tui-record-generated-dispatch-receipt",
-    "tui-record-child-dispatch-failure",
-    "tui-record-child-output-failure",
-    "tui-child-dispatch-receipts",
-    "tui-cleanup-transient-root",
-    "tui-child-contract",
-    "tui-inline-handoff",
-    "patch-proposal",
+    "retention-preview",
+    "retention-sweep",
 )
-CONTROLLER_INTERFACE = "nlp-refinement-foreground-controller/v1"
-CONTROLLER_SUBCOMMANDS = ("runtime-identity", "start", "resume", "status", "probe")
+CONTROLLER_INTERFACE = "nlp-refinement-batch-codex-exec/v1"
+CONTROLLER_SUBCOMMANDS = ("runtime-identity", "start", "resume", "status", "reports")
 
 
 def _blocked(code: str, *, completed: list[str] | None = None) -> dict[str, object]:

@@ -11,8 +11,9 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import threading
 import time
-from typing import Protocol
+from typing import Callable, Protocol
 
 from nlp_refinement.patch_proposal_adapter import ingest_patch_proposal
 from nlp_refinement.review_adapter import ingest_review
@@ -76,6 +77,8 @@ class ControllerRunner:
         target_root: Path,
         journal: ControllerJournal | None = None,
         session_id: str | None = None,
+        progress: Callable[[dict[str, object]], None] | None = None,
+        heartbeat_interval_seconds: float = 10.0,
     ) -> None:
         self.store = store
         self.transport = transport
@@ -84,6 +87,10 @@ class ControllerRunner:
             raise ControllerInputError("controller journal and session must be provided together")
         self.journal = journal
         self.session_id = session_id
+        if heartbeat_interval_seconds <= 0:
+            raise ControllerInputError("controller heartbeat interval must be positive")
+        self.progress = progress
+        self.heartbeat_interval_seconds = heartbeat_interval_seconds
 
     def disposition(self, run_id: str) -> str:
         run = self.store.get_run(run_id)
@@ -207,10 +214,11 @@ class ControllerRunner:
                 role="proposer", store=self.store, project_root=self.target_root, run_id=run_id,
             )
             handoff = dict(proposer["phase_handoff"])
-            validate_proposal_draft(draft, handoff)
-        except (ValueError, WorkflowStateError):
+            draft = validate_proposal_draft(draft, handoff)
+        except (ValueError, WorkflowStateError) as error:
             self._record_output_failure(
                 run_id, "proposer", draft, "schema-invalid", stage="proposal-draft-contract",
+                validation_error=error,
             )
             return False
         assessment = self._dispatch(run_id, "proposal-assessor", proposal_draft=draft)
@@ -263,6 +271,14 @@ class ControllerRunner:
                 inline_handoff=inline,
                 now=self._now(),
             )
+        self._emit_progress("child-dispatch-started", run_id=run_id, role=role)
+        heartbeat_stop = threading.Event()
+        heartbeat = threading.Thread(
+            target=self._emit_heartbeats,
+            args=(heartbeat_stop, run_id, role),
+            daemon=True,
+        )
+        heartbeat.start()
         try:
             result = self.transport.complete(role=role, prompt=prompt, target_root=self.target_root)
         except HostTransportError as error:
@@ -284,6 +300,10 @@ class ControllerRunner:
                 now=self._now(),
             )
             return None
+        finally:
+            heartbeat_stop.set()
+            heartbeat.join()
+        self._emit_progress("child-final-received", run_id=run_id, role=role)
         receipt = build_child_dispatch_receipt(
             inline,
             submitted_prompt=prompt,
@@ -312,6 +332,7 @@ class ControllerRunner:
 
     def _record_output_failure(
         self, run_id: str, role: str, output: object, reason_code: str, *, stage: str,
+        validation_error: Exception | None = None,
     ) -> None:
         rendered = output if isinstance(output, str) else json.dumps(
             output, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
@@ -331,10 +352,25 @@ class ControllerRunner:
                 "output_sha256": hashlib.sha256(rendered.encode("utf-8")).hexdigest(),
                 **(
                     {"stage": "json-decode", "code": "invalid-json", "missing_required_fields": [], "unexpected_field_count": 0}
-                    if stage == "json-decode" else classify_child_output_failure(role, output, stage=stage)
+                    if stage == "json-decode" else classify_child_output_failure(
+                        role, output, stage=stage, validation_error=validation_error,
+                    )
                 ),
             },
         )
+
+    def _emit_progress(self, event: str, *, run_id: str, role: str) -> None:
+        if self.progress is not None:
+            self.progress({
+                "schema_version": "nlp-refinement-controller-progress/v1",
+                "event": event,
+                "run_id": run_id,
+                "role": role,
+            })
+
+    def _emit_heartbeats(self, stop: threading.Event, run_id: str, role: str) -> None:
+        while not stop.wait(self.heartbeat_interval_seconds):
+            self._emit_progress("child-dispatch-heartbeat", run_id=run_id, role=role)
 
     @staticmethod
     def _now() -> int:

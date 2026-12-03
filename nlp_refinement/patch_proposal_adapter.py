@@ -12,7 +12,7 @@ import secrets
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from nlp_refinement.state_store import StateStore
+from nlp_refinement.state_store import StateStore, UNIFIED_DIFF_DIAGNOSTIC_CODES
 
 
 HASH = re.compile(r"[a-f0-9]{64}")
@@ -39,6 +39,17 @@ MAX_DIFF_BYTES = 64 * 1024
 
 class PatchProposalInputError(ValueError):
     """Raised when a submitted human-only patch proposal is invalid."""
+
+    def __init__(self, message: str, *, diagnostic_code: str | None = None) -> None:
+        super().__init__(message)
+        self.diagnostic_code = diagnostic_code
+
+
+def _unified_diff_error(message: str, diagnostic_code: str) -> PatchProposalInputError:
+    """Create a stable, content-free diagnostic that the ledger can accept."""
+    if diagnostic_code not in UNIFIED_DIFF_DIAGNOSTIC_CODES:
+        raise RuntimeError("unknown unified diff diagnostic code")
+    return PatchProposalInputError(message, diagnostic_code=diagnostic_code)
 
 
 def load_patch_proposal(path: Path) -> dict[str, Any]:
@@ -75,7 +86,10 @@ def _hunk_count(match: re.Match[str], name: str) -> int:
 def _validate_hunk(lines: list[str], start: int) -> int:
     header = HUNK_HEADER.fullmatch(lines[start])
     if header is None:
-        raise PatchProposalInputError("unified_diff has a malformed hunk header")
+        raise _unified_diff_error(
+            "unified_diff has a malformed hunk header",
+            diagnostic_code="unified-diff-malformed-hunk-header",
+        )
     old_remaining = _hunk_count(header, "old_count")
     new_remaining = _hunk_count(header, "new_count")
     index = start + 1
@@ -89,23 +103,35 @@ def _validate_hunk(lines: list[str], start: int) -> int:
             break
         if line == "\\ No newline at end of file":
             if not saw_content or just_saw_no_newline_marker:
-                raise PatchProposalInputError("unified_diff has an invalid no-newline marker")
+                raise _unified_diff_error(
+                    "unified_diff has an invalid no-newline marker",
+                    diagnostic_code="unified-diff-invalid-no-newline-marker",
+                )
             just_saw_no_newline_marker = True
             index += 1
             continue
         if not line or line[0] not in {" ", "+", "-"}:
-            raise PatchProposalInputError("unified_diff has an invalid hunk content line")
+            raise _unified_diff_error(
+                "unified_diff has an invalid hunk content line",
+                diagnostic_code="unified-diff-invalid-hunk-content",
+            )
         if line[0] in {" ", "-"}:
             old_remaining -= 1
         if line[0] in {" ", "+"}:
             new_remaining -= 1
         if old_remaining < 0 or new_remaining < 0:
-            raise PatchProposalInputError("unified_diff hunk line counts exceed its header")
+            raise _unified_diff_error(
+                "unified_diff hunk line counts exceed its header",
+                diagnostic_code="unified-diff-hunk-count-exceeds-header",
+            )
         saw_content = True
         just_saw_no_newline_marker = False
         index += 1
     if old_remaining != 0 or new_remaining != 0:
-        raise PatchProposalInputError("unified_diff hunk line counts do not match its header")
+        raise _unified_diff_error(
+            "unified_diff hunk line counts do not match its header",
+            diagnostic_code="unified-diff-hunk-count-mismatch",
+        )
     return index
 
 
@@ -113,9 +139,20 @@ def validate_unified_diff(value: str) -> None:
     """Validate patch syntax without opening or applying its target path."""
     encoded = value.encode("utf-8")
     if len(encoded) > MAX_DIFF_BYTES:
-        raise PatchProposalInputError("unified_diff exceeds the 64 KiB proposal limit")
-    if "\x00" in value or not value.endswith("\n"):
-        raise PatchProposalInputError("unified_diff must be NUL-free and end with a newline")
+        raise _unified_diff_error(
+            "unified_diff exceeds the 64 KiB proposal limit",
+            diagnostic_code="unified-diff-exceeds-size-limit",
+        )
+    if "\x00" in value:
+        raise _unified_diff_error(
+            "unified_diff must be NUL-free",
+            diagnostic_code="unified-diff-contains-nul",
+        )
+    if not value.endswith("\n"):
+        raise _unified_diff_error(
+            "unified_diff must end with a newline",
+            diagnostic_code="unified-diff-missing-final-newline",
+        )
     lines = value.splitlines()
     index = 0
     file_blocks = 0
@@ -127,17 +164,26 @@ def validate_unified_diff(value: str) -> None:
             or not lines[index + 1].startswith("+++ ")
             or not lines[index + 1][4:].strip()
         ):
-            raise PatchProposalInputError("unified_diff must contain paired --- and +++ file headers")
+            raise _unified_diff_error(
+                "unified_diff must contain paired --- and +++ file headers",
+                diagnostic_code="unified-diff-missing-file-headers",
+            )
         index += 2
         hunk_count = 0
         while index < len(lines) and not (lines[index].startswith("--- ") and hunk_count > 0):
             index = _validate_hunk(lines, index)
             hunk_count += 1
         if hunk_count == 0:
-            raise PatchProposalInputError("unified_diff file block must contain a hunk")
+            raise _unified_diff_error(
+                "unified_diff file block must contain a hunk",
+                diagnostic_code="unified-diff-missing-hunk",
+            )
         file_blocks += 1
     if file_blocks == 0:
-        raise PatchProposalInputError("unified_diff must contain a file block")
+        raise _unified_diff_error(
+            "unified_diff must contain a file block",
+            diagnostic_code="unified-diff-missing-file-block",
+        )
 
 
 def _validate_assessment(value: Any, proposer_id: str) -> None:

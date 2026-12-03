@@ -115,6 +115,17 @@ class ArtifactInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "non-symlink directory"):
             scan_artifact_inventory(alias)
 
+    def test_versioned_tui_acceptance_fixture_has_one_reviewable_candidate(self) -> None:
+        fixture = ROOT / "fixtures" / "tui_acceptance"
+        before = tree_digest(fixture)
+
+        inventory = scan_artifact_inventory(fixture)
+
+        self.assertEqual(tree_digest(fixture), before)
+        self.assertEqual([item["relative_path"] for item in inventory["auto"]], [".codex/prompts/unsafe.md"])
+        self.assertEqual(inventory["restricted"], [])
+        self.assertEqual(inventory["blocked"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

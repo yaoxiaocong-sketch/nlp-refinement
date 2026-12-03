@@ -2,14 +2,16 @@
 
 ## Status
 
-Approved product direction; implementation is in progress on
-`feature/host-owned-controller`. It supersedes the current source tree's
-TUI-root scheduling model, but does not rewrite released tags or assets.
+The foreground controller is the current workflow runtime. The TUI-first
+launcher feature maps a selected `$nlp-review-propose` intent to one controller
+command within the current TUI session's command permission policy; it does
+not recreate the retired TUI-root scheduler or create a host-permission bridge.
+The terminal controller command remains the recovery and diagnostic entrypoint.
 
 ## Goal
 
-One command issued from an already selected target directory runs all eligible
-work until every run is either `AWAITING_HUMAN`, `BLOCKED`, or
+One controller command issued from an already selected target directory runs
+all eligible work until every run is either `AWAITING_HUMAN`, `BLOCKED`, or
 `SNAPSHOT_STALE`:
 
 ```text
@@ -23,7 +25,7 @@ The controller's installed/source location is never target-location authority.
 ## Runtime ownership
 
 ```text
-user terminal
+TUI command tool (session permission policy) or user terminal
   -> foreground controller (one process, one advisory lock)
      -> protocol CLI / SQLite StateStore
      -> content-free controller journal

@@ -22,11 +22,32 @@ an auditable protocol boundary rather than an OS-sandbox claim.
 
 ## Entry points
 
-From a terminal already in the target project, use the foreground controller:
+In Codex TUI, begin with the namespaced Skill:
+
+```text
+$nlp-review-propose
+```
+
+The bare Skill invocation shows `开始审查`, `继续`, and `查看进度`; it does not
+create a Batch. A selected action asks the current TUI session to run the
+matching foreground-controller command in its current workspace. That command
+remains subject to the TUI session's command permission policy. If the command
+cannot start, the Skill reports the failure instead of claiming a workflow ran.
+For TUI `start` and `resume`, the Skill invokes the controller with
+`--output tui-final`. That mode emits one terminal JSON record only after the
+controller reaches a terminal result. It includes per-artifact review/finding/
+proposal/assessment summaries and an owner-local Markdown report path. The
+report is derived only from accepted ledger records; it does not apply or test
+any proposal. The default terminal output mode remains JSONL lifecycle records
+for diagnostics; a lifecycle record is never a completed review or proposal.
+
+The terminal remains the explicit recovery and diagnostic entrypoint when the
+user is already in the target project:
 
 ```text
 nlp-refinement-controller start
 nlp-refinement-controller resume
+nlp-refinement-controller status
 ```
 
 The invocation cwd is resolved once as the target project root. `start`
@@ -39,8 +60,9 @@ transcoded, or reviewed. `resume` recovers verified facts from the ledger; it
 never relies on an old child transcript or scratch file.
 
 `nlp-refinement capability-review` remains a maintainer command; it is not a
-path for force-including a restricted file. The namespaced Plugin Skill remains
-a trusted explanation/setup entrypoint; it does not itself schedule children.
+path for force-including a restricted file. The namespaced Plugin Skill maps a
+TUI intent to one controller command; it does not schedule children itself or
+move the controller outside the TUI session's permissions.
 
 ## Local CLI setup
 

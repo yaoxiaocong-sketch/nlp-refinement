@@ -59,7 +59,7 @@ command unless a defined stop condition occurs.
 | TUI root | Policy-driven AUTO batching, serial delegation, schema gates, user-facing summary | Native-child final output routed to the Plugin adapters |
 | `reviewer` generic TUI child | Read the snapshot-bound artifact and generated reviewer contract | Exactly one `review-result/v5` JSON object |
 | Plugin adapters and StateStore | Inventory, Batch/run persistence, snapshot checks, schema checks, findings and artifacts | Immutable ledger facts and bounded status |
-| `proposer` generic TUI child | Read the same snapshot-bound artifact, validated handoff facts, and generated proposer contract | Exactly one unpersisted `proposal-draft/v1` JSON object |
+| `proposer` generic TUI child | Read the same snapshot-bound artifact, validated handoff facts, and generated proposer contract | Exactly one unpersisted `proposal-draft/v2` edit-intent JSON object; root deterministically materializes its unified diff |
 | `proposal-assessor` generic TUI child | Read one root-validated draft, accepted evidence, and generated assessor contract | Exactly one unpersisted `proposal-assessment/v1` JSON object with an ID distinct from the proposer |
 | Human | Resolves prompts, maintains policy capability decisions, reads and manually applies any proposal | Explicit decision |
 

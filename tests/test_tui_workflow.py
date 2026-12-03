@@ -18,6 +18,7 @@ from nlp_refinement.state_store import StateStore
 from nlp_refinement.tui_workflow import (
     SnapshotStaleError,
     WorkflowStateError,
+    WorkflowValidationError,
     build_child_dispatch_receipt,
     build_child_contract,
     build_inline_child_handoff,
@@ -99,10 +100,20 @@ class TuiWorkflowTests(unittest.TestCase):
             now=1_001,
         )
 
+    @staticmethod
+    def _as_v2_edit_intent(draft: dict[str, object], handoff: dict[str, object]) -> dict[str, object]:
+        proposal = draft["proposals"][0]
+        proposal.pop("unified_diff", None)
+        proposal["target_reference"] = handoff["artifact_relative_path"]
+        proposal["exact_old_text"] = handoff["artifact_model_view"]
+        proposal["replacement_text"] = handoff["artifact_model_view"] + "# replacement\n"
+        draft["schema_version"] = "proposal-draft/v2"
+        return draft
+
     def test_child_contracts_are_closed_and_derived_from_the_phase_validators(self) -> None:
         proposer = build_child_contract("proposer")
         self.assertEqual(proposer["contract_version"], "tui-child-contract/v6")
-        self.assertEqual(proposer["output_schema"], "proposal-draft/v1")
+        self.assertEqual(proposer["output_schema"], "proposal-draft/v2")
         self.assertEqual(
             set(proposer["top_level_fields"]),
             {
@@ -114,7 +125,7 @@ class TuiWorkflowTests(unittest.TestCase):
         self.assertEqual(
             set(proposer["collection_item_fields"]["proposals"]),
             {
-                "finding_id", "target_reference", "unified_diff", "rationale",
+                "finding_id", "target_reference", "exact_old_text", "replacement_text", "rationale",
                 "target_invariants", "causal_claim", "causal_evidence_refs",
                 "authorization_basis", "verification_plan", "regression_plan",
                 "known_risks", "alternatives_considered", "claims_not_yet_verified",
@@ -124,7 +135,7 @@ class TuiWorkflowTests(unittest.TestCase):
         self.assertEqual(
             proposer["top_level_literal_fields"],
             {
-                "schema_version": "proposal-draft/v1",
+                "schema_version": "proposal-draft/v2",
                 "phase_name": "proposal-draft",
                 "no_target_write_attestation": True,
             },
@@ -135,25 +146,20 @@ class TuiWorkflowTests(unittest.TestCase):
             {
                 "string_fields": [
                     "alternatives_considered", "causal_claim", "claims_not_yet_verified",
-                    "known_risks", "rationale", "regression_plan", "target_reference",
-                    "unified_diff", "verification_plan",
+                    "exact_old_text", "known_risks", "rationale", "regression_plan",
+                    "target_reference", "verification_plan",
                 ],
                 "nonempty_string_array_fields": ["causal_evidence_refs", "target_invariants"],
                 "literal_fields": {"authorization_basis": "review-only-human-application"},
             },
         )
         self.assertEqual(
-            proposer["unified_diff_requirements"],
+            proposer["edit_intent_requirements"],
             {
-                "nul_free": True,
-                "ends_with_newline": True,
-                "paired_file_headers": True,
-                "at_least_one_hunk_per_file": True,
-                "hunk_line_count_rule": (
-                    "For each @@ -old_start,old_count +new_start,new_count @@ header, "
-                    "old_count equals the number of following hunk lines beginning with "
-                    "a space or '-', and new_count equals the number beginning with a space or '+'."
-                ),
+                "target_reference_must_equal_artifact": True,
+                "exact_old_text_must_match_once": True,
+                "replacement_text_may_be_empty": True,
+                "root_generates_unified_diff": True,
             },
         )
         assessor = build_child_contract("proposal-assessor")
@@ -246,7 +252,7 @@ class TuiWorkflowTests(unittest.TestCase):
         )
         fixture = json.loads((ROOT / "fixtures/v6/patch-proposal-result.json").read_text(encoding="utf-8"))
         draft = {
-            "schema_version": "proposal-draft/v1",
+            "schema_version": "proposal-draft/v2",
             "phase_name": "proposal-draft",
             "proposer_id": "tui-native-proposer",
             "summary": fixture["summary"],
@@ -259,6 +265,8 @@ class TuiWorkflowTests(unittest.TestCase):
         }
         draft["proposals"][0]["finding_id"] = proposer["phase_handoff"]["open_finding_ids"][0]
         draft["proposals"][0]["causal_evidence_refs"] = [draft["review_artifact_id"]]
+        draft = self._as_v2_edit_intent(draft, proposer["phase_handoff"])
+        draft = validate_proposal_draft(draft, proposer["phase_handoff"])
         assessor = build_inline_child_handoff(
             role="proposal-assessor", store=self.store, project_root=self.root, run_id=self.run_id,
             proposal_draft=draft,
@@ -369,7 +377,7 @@ class TuiWorkflowTests(unittest.TestCase):
         self.assertEqual(handoff["artifact_relative_path"], "AGENTS.md")
         self.assertEqual(handoff["review_artifact_id"], accepted["artifact_id"])
         self.assertEqual(handoff["open_finding_ids"], ["F-001"])
-        self.assertEqual(handoff["proposal_draft_schema"], "proposal-draft/v1")
+        self.assertEqual(handoff["proposal_draft_schema"], "proposal-draft/v2")
         self.assertEqual(handoff["final_proposal_schema"], "patch-proposal-result/v6")
         self.assertEqual(handoff["artifact_model_view"], "# fixture artifact\n")
         self.assertEqual([finding["finding_id"] for finding in handoff["validated_findings"]], ["F-001"])
@@ -397,7 +405,7 @@ class TuiWorkflowTests(unittest.TestCase):
         handoff = build_proposal_handoff(self.store, self.root, self.run_id)
         fixture = json.loads((ROOT / "fixtures/v6/patch-proposal-result.json").read_text(encoding="utf-8"))
         draft = {
-            "schema_version": "proposal-draft/v1",
+            "schema_version": "proposal-draft/v2",
             "phase_name": "proposal-draft",
             "proposer_id": "tui-native-proposer",
             "summary": fixture["summary"],
@@ -408,17 +416,18 @@ class TuiWorkflowTests(unittest.TestCase):
         }
         draft["proposals"][0]["finding_id"] = handoff["open_finding_ids"][0]
         draft["proposals"][0]["causal_evidence_refs"] = [handoff["review_artifact_id"]]
-        validate_proposal_draft(draft, handoff)
-        array_risks = json.loads(json.dumps(draft))
+        source_draft = self._as_v2_edit_intent(draft, handoff)
+        array_risks = json.loads(json.dumps(source_draft))
         array_risks["proposals"][0]["known_risks"] = ["runtime remains unverified"]
         with self.assertRaisesRegex(WorkflowStateError, "known_risks must be a non-empty string"):
             validate_proposal_draft(array_risks, handoff)
-        duplicate_evidence = json.loads(json.dumps(draft))
+        duplicate_evidence = json.loads(json.dumps(source_draft))
         duplicate_evidence["proposals"][0]["causal_evidence_refs"] = [
             handoff["review_artifact_id"], handoff["review_artifact_id"],
         ]
         with self.assertRaisesRegex(WorkflowStateError, "evidence must bind exactly"):
             validate_proposal_draft(duplicate_evidence, handoff)
+        draft = validate_proposal_draft(source_draft, handoff)
         assessment = {
             "schema_version": "proposal-assessment/v1",
             "phase_name": "proposal-assessment",
@@ -440,13 +449,16 @@ class TuiWorkflowTests(unittest.TestCase):
         self.assertEqual(final["schema_version"], "6.0")
         self.assertEqual(final["proposer_id"], "tui-native-proposer")
         self.assertEqual(final["proposals"][0]["assessment"]["assessor_id"], "tui-native-proposal-assessor")
+        self.assertIn("unified_diff", final["proposals"][0])
+        self.assertNotIn("exact_old_text", final["proposals"][0])
+        self.assertNotIn("replacement_text", final["proposals"][0])
         validate_patch_proposal(final)
 
     def test_assessment_rejects_self_assessment_or_a_different_draft(self) -> None:
         self._accept_review()
         handoff = build_proposal_handoff(self.store, self.root, self.run_id)
         draft = {
-            "schema_version": "proposal-draft/v1",
+            "schema_version": "proposal-draft/v2",
             "phase_name": "proposal-draft",
             "proposer_id": "tui-native-proposer",
             "summary": "fixture draft",
@@ -456,7 +468,8 @@ class TuiWorkflowTests(unittest.TestCase):
             "proposals": [{
                 "finding_id": handoff["open_finding_ids"][0],
                 "target_reference": "AGENTS.md",
-                "unified_diff": "--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-old\n+new\n",
+                "exact_old_text": handoff["artifact_model_view"],
+                "replacement_text": handoff["artifact_model_view"] + "# replacement\n",
                 "rationale": "fixture rationale",
                 "target_invariants": [handoff["validated_findings"][0]["invariant_id"]],
                 "causal_claim": "fixture causal claim",
@@ -469,6 +482,7 @@ class TuiWorkflowTests(unittest.TestCase):
                 "claims_not_yet_verified": "the diff is not applied",
             }],
         }
+        draft = validate_proposal_draft(draft, handoff)
         assessment = {
             "schema_version": "proposal-assessment/v1",
             "phase_name": "proposal-assessment",
@@ -500,18 +514,19 @@ class TuiWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowStateError, "evidence must bind exactly"):
             validate_proposal_assessment(assessment, draft, handoff)
 
-    def test_draft_rejects_a_malformed_unified_diff_before_assessment(self) -> None:
+    def test_draft_rejects_edit_text_absent_from_the_snapshot_before_assessment(self) -> None:
         self._accept_review()
         handoff = build_proposal_handoff(self.store, self.root, self.run_id)
         draft = {
-            "schema_version": "proposal-draft/v1", "phase_name": "proposal-draft",
+            "schema_version": "proposal-draft/v2", "phase_name": "proposal-draft",
             "proposer_id": "tui-native-proposer", "summary": "fixture draft",
             "base_snapshot_hash": handoff["snapshot_hash"],
             "review_artifact_id": handoff["review_artifact_id"],
             "no_target_write_attestation": True,
             "proposals": [{
                 "finding_id": handoff["open_finding_ids"][0], "target_reference": "AGENTS.md",
-                "unified_diff": "--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-old\n+new",
+                "exact_old_text": "absent source text\n",
+                "replacement_text": "replacement\n",
                 "rationale": "fixture rationale", "target_invariants": ["I-REVIEW"],
                 "causal_claim": "fixture causal claim",
                 "causal_evidence_refs": [handoff["review_artifact_id"]],
@@ -522,21 +537,119 @@ class TuiWorkflowTests(unittest.TestCase):
                 "claims_not_yet_verified": "the diff is not applied",
             }],
         }
-        with self.assertRaisesRegex(WorkflowStateError, "unified_diff"):
+        with self.assertRaises(WorkflowValidationError) as raised:
             validate_proposal_draft(draft, handoff)
+        self.assertEqual(raised.exception.diagnostic_code, "edit-old-text-not-found")
+
+    def test_draft_rejects_an_ambiguous_or_noop_edit_before_diff_generation(self) -> None:
+        self._accept_review()
+        handoff = build_proposal_handoff(self.store, self.root, self.run_id)
+        fixture = json.loads((ROOT / "fixtures/v6/patch-proposal-result.json").read_text(encoding="utf-8"))
+        draft = {
+            "schema_version": "proposal-draft/v2", "phase_name": "proposal-draft",
+            "proposer_id": "tui-native-proposer", "summary": fixture["summary"],
+            "base_snapshot_hash": handoff["snapshot_hash"],
+            "review_artifact_id": handoff["review_artifact_id"],
+            "no_target_write_attestation": True,
+            "proposals": [{key: value for key, value in fixture["proposals"][0].items() if key != "assessment"}],
+        }
+        draft["proposals"][0]["finding_id"] = handoff["open_finding_ids"][0]
+        draft["proposals"][0]["causal_evidence_refs"] = [handoff["review_artifact_id"]]
+        draft = self._as_v2_edit_intent(draft, handoff)
+        draft["proposals"][0]["replacement_text"] = draft["proposals"][0]["exact_old_text"]
+        with self.assertRaises(WorkflowValidationError) as raised:
+            validate_proposal_draft(draft, handoff)
+        self.assertEqual(raised.exception.diagnostic_code, "edit-noop")
+
+        ambiguous = json.loads(json.dumps(draft))
+        ambiguous["proposals"][0]["replacement_text"] = "replacement\n"
+        ambiguous["proposals"][0]["exact_old_text"] = "repeat\n"
+        ambiguous_handoff = json.loads(json.dumps(handoff))
+        ambiguous_handoff["artifact_model_view"] = "repeat\nrepeat\n"
+        with self.assertRaises(WorkflowValidationError) as raised:
+            validate_proposal_draft(ambiguous, ambiguous_handoff)
+        self.assertEqual(raised.exception.diagnostic_code, "edit-old-text-ambiguous")
+
+        overlapping_occurrences = json.loads(json.dumps(ambiguous))
+        overlapping_occurrences["proposals"][0]["exact_old_text"] = "aaa"
+        overlapping_handoff = json.loads(json.dumps(handoff))
+        overlapping_handoff["artifact_model_view"] = "aaaa"
+        with self.assertRaises(WorkflowValidationError) as raised:
+            validate_proposal_draft(overlapping_occurrences, overlapping_handoff)
+        self.assertEqual(raised.exception.diagnostic_code, "edit-old-text-ambiguous")
+
+    def test_draft_rejects_overlapping_edit_intents(self) -> None:
+        self._accept_review()
+        handoff = build_proposal_handoff(self.store, self.root, self.run_id)
+        second_finding = dict(handoff["validated_findings"][0])
+        second_finding["finding_id"] = "F-SECOND"
+        overlapping_handoff = json.loads(json.dumps(handoff))
+        overlapping_handoff["validated_findings"].append(second_finding)
+        overlapping_handoff["open_finding_ids"].append("F-SECOND")
+        overlapping_handoff["required_target_invariant_by_finding"]["F-SECOND"] = second_finding["invariant_id"]
+        fixture = json.loads((ROOT / "fixtures/v6/patch-proposal-result.json").read_text(encoding="utf-8"))
+        first = {key: value for key, value in fixture["proposals"][0].items() if key != "assessment"}
+        first.pop("unified_diff")
+        second = json.loads(json.dumps(first))
+        first.update({
+            "finding_id": handoff["open_finding_ids"][0],
+            "target_reference": handoff["artifact_relative_path"],
+            "exact_old_text": "# fixture",
+            "replacement_text": "# reviewed",
+            "causal_evidence_refs": [handoff["review_artifact_id"]],
+        })
+        second.update({
+            "finding_id": "F-SECOND",
+            "target_reference": handoff["artifact_relative_path"],
+            "exact_old_text": "# fixture artifact",
+            "replacement_text": "# reviewed artifact",
+            "causal_evidence_refs": [handoff["review_artifact_id"]],
+        })
+        draft = {
+            "schema_version": "proposal-draft/v2", "phase_name": "proposal-draft",
+            "proposer_id": "tui-native-proposer", "summary": fixture["summary"],
+            "base_snapshot_hash": handoff["snapshot_hash"],
+            "review_artifact_id": handoff["review_artifact_id"],
+            "no_target_write_attestation": True,
+            "proposals": [first, second],
+        }
+        with self.assertRaises(WorkflowValidationError) as raised:
+            validate_proposal_draft(draft, overlapping_handoff)
+        self.assertEqual(raised.exception.diagnostic_code, "edit-overlap")
+
+    def test_draft_materializes_an_explicit_deletion_without_writing_the_snapshot(self) -> None:
+        self._accept_review()
+        handoff = build_proposal_handoff(self.store, self.root, self.run_id)
+        fixture = json.loads((ROOT / "fixtures/v6/patch-proposal-result.json").read_text(encoding="utf-8"))
+        source_draft = {
+            "schema_version": "proposal-draft/v2", "phase_name": "proposal-draft",
+            "proposer_id": "tui-native-proposer", "summary": fixture["summary"],
+            "base_snapshot_hash": handoff["snapshot_hash"],
+            "review_artifact_id": handoff["review_artifact_id"],
+            "no_target_write_attestation": True,
+            "proposals": [{key: value for key, value in fixture["proposals"][0].items() if key != "assessment"}],
+        }
+        source_draft["proposals"][0]["finding_id"] = handoff["open_finding_ids"][0]
+        source_draft["proposals"][0]["causal_evidence_refs"] = [handoff["review_artifact_id"]]
+        source_draft = self._as_v2_edit_intent(source_draft, handoff)
+        source_draft["proposals"][0]["replacement_text"] = ""
+        materialized = validate_proposal_draft(source_draft, handoff)
+        self.assertIn("--- a/AGENTS.md\n", materialized["proposals"][0]["unified_diff"])
+        self.assertEqual(self.artifact.read_text(encoding="utf-8"), handoff["artifact_model_view"])
 
     def test_draft_rejects_an_invariant_not_linked_to_its_finding_before_assessment(self) -> None:
         self._accept_review()
         handoff = build_proposal_handoff(self.store, self.root, self.run_id)
         draft = {
-            "schema_version": "proposal-draft/v1", "phase_name": "proposal-draft",
+            "schema_version": "proposal-draft/v2", "phase_name": "proposal-draft",
             "proposer_id": "tui-native-proposer", "summary": "fixture draft",
             "base_snapshot_hash": handoff["snapshot_hash"],
             "review_artifact_id": handoff["review_artifact_id"],
             "no_target_write_attestation": True,
             "proposals": [{
                 "finding_id": handoff["open_finding_ids"][0], "target_reference": "AGENTS.md",
-                "unified_diff": "--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-old\n+new\n",
+                "exact_old_text": handoff["artifact_model_view"],
+                "replacement_text": handoff["artifact_model_view"] + "# replacement\n",
                 "rationale": "fixture rationale", "target_invariants": ["I-NOT-LINKED"],
                 "causal_claim": "fixture causal claim",
                 "causal_evidence_refs": [handoff["review_artifact_id"]],
@@ -556,7 +669,7 @@ class TuiWorkflowTests(unittest.TestCase):
         handoff = build_proposal_handoff(self.store, self.root, self.run_id)
         fixture = json.loads((ROOT / "fixtures/v6/patch-proposal-result.json").read_text(encoding="utf-8"))
         draft = {
-            "schema_version": "proposal-draft/v1", "phase_name": "proposal-draft",
+            "schema_version": "proposal-draft/v2", "phase_name": "proposal-draft",
             "proposer_id": "tui-native-proposer", "summary": fixture["summary"],
             "base_snapshot_hash": handoff["snapshot_hash"],
             "review_artifact_id": handoff["review_artifact_id"],
@@ -565,6 +678,7 @@ class TuiWorkflowTests(unittest.TestCase):
         }
         draft["proposals"][0]["finding_id"] = handoff["open_finding_ids"][0]
         draft["proposals"][0]["causal_evidence_refs"] = [handoff["review_artifact_id"]]
+        draft = self._as_v2_edit_intent(draft, handoff)
         draft["proposals"][0]["authorization_basis"] = "human-only-but-not-protocol-value"
         with self.assertRaisesRegex(WorkflowStateError, "authorization_basis"):
             validate_proposal_draft(draft, handoff)

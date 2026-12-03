@@ -963,8 +963,24 @@ def retention_preview(args: argparse.Namespace, store: StateStore) -> int:
 
 def retention_sweep(args: argparse.Namespace, store: StateStore) -> int:
     now = args.now if args.now is not None else now_epoch()
+    # Reports are human-readable projections of accepted ledger content.  Any
+    # Batch with a purged child could otherwise retain that content outside the
+    # StateStore's retention boundary, so remove only its regular local report.
+    preview = store.retention_preview(now)
+    affected_batches = store.batch_ids_for_run_ids([
+        str(action["run_id"])
+        for action in preview["actions"]
+        if action["action"] == "purge-run"
+    ])
     applied = store.apply_retention(args.confirm_plan_hash, now)
-    output({"command": "retention-sweep", **applied})
+    report_dir = store.database_path.parent / "reports"
+    removed_reports: list[str] = []
+    for batch_id in affected_batches:
+        report = report_dir / f"{batch_id}.md"
+        if report.is_file() and not report.is_symlink():
+            report.unlink()
+            removed_reports.append(batch_id)
+    output({"command": "retention-sweep", **applied, "removed_report_batch_ids": removed_reports})
     return 0
 
 

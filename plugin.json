@@ -12,7 +12,7 @@
         "shortDescription": "Bounded and auditable refinement loops",
         "longDescription": "Guides a durable-local foreground-controller review, proposal, and independent assessment workflow through the separately installed NLP-refinement CLI. It validates v5 NL-artifact reviews and human-only proposals while preserving SQLite receipts; it never applies or tests a target change.",
         "defaultPrompt": [
-          "Use $nlp-review-propose start to select artifacts for a human-only NLP-refinement workflow."
+          "Use $nlp-review-propose to choose a human-only NLP-refinement action."
         ]
       }
     }

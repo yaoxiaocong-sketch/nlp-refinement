@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -108,15 +109,16 @@ class FindingTransport:
             )
         if role == "proposer":
             finding = handoff["validated_findings"][0]
+            original = handoff["artifact_model_view"]
             return HostResult(
                 child_thread_id=f"child-{len(self.calls)}",
                 final_text=json.dumps({
-                    "schema_version": "proposal-draft/v1", "phase_name": "proposal-draft", "proposer_id": "proposer-a",
+                    "schema_version": "proposal-draft/v2", "phase_name": "proposal-draft", "proposer_id": "proposer-a",
                     "summary": "Human-only proposal.", "base_snapshot_hash": handoff["snapshot_hash"],
                     "review_artifact_id": handoff["review_artifact_id"], "no_target_write_attestation": True,
                     "proposals": [{
                         "finding_id": finding["finding_id"], "target_reference": handoff["artifact_relative_path"],
-                        "unified_diff": "--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-old\n+new\n",
+                        "exact_old_text": original, "replacement_text": original + "# reviewed\n",
                         "rationale": "Fix the finding for human application.",
                         "target_invariants": [finding["invariant_id"]],
                         "causal_claim": "The proposal addresses the finding.",
@@ -149,6 +151,24 @@ class FindingTransport:
                 }),
             )
         raise AssertionError(f"unexpected role: {role}")
+
+
+class InvalidEditTransport(FindingTransport):
+    """Return a closed-shape draft whose exact source text is deliberately invalid."""
+
+    def complete(self, *, role: str, prompt: str, target_root: Path) -> HostResult:
+        result = super().complete(role=role, prompt=prompt, target_root=target_root)
+        if role != "proposer":
+            return result
+        draft = json.loads(result.final_text)
+        draft["proposals"][0]["exact_old_text"] = "absent fixture text\n"
+        return HostResult(child_thread_id=result.child_thread_id, final_text=json.dumps(draft))
+
+
+class SlowNoFindingTransport(FakeTransport):
+    def complete(self, *, role: str, prompt: str, target_root: Path) -> HostResult:
+        time.sleep(0.03)
+        return super().complete(role=role, prompt=prompt, target_root=target_root)
 
 
 class ControllerRunnerTests(unittest.TestCase):
@@ -206,6 +226,40 @@ class ControllerRunnerTests(unittest.TestCase):
                 ControllerRunner(self.store, transport, target_root=self.target).disposition(str(item["child_run_id"])),
                 "AWAITING_HUMAN",
             )
+
+    def test_runner_emits_a_non_sensitive_heartbeat_while_a_child_turn_is_pending(self) -> None:
+        progress: list[dict[str, object]] = []
+        result = ControllerRunner(
+            self.store,
+            SlowNoFindingTransport(),
+            target_root=self.target,
+            progress=progress.append,
+            heartbeat_interval_seconds=0.005,
+        ).run_batch("batch_controller01")
+
+        self.assertEqual(result["controller_status"], "COMPLETE")
+        self.assertTrue(any(event["event"] == "child-dispatch-started" for event in progress))
+        self.assertTrue(any(event["event"] == "child-dispatch-heartbeat" for event in progress))
+        self.assertTrue(any(event["event"] == "child-final-received" for event in progress))
+        rendered = json.dumps(progress, sort_keys=True)
+        self.assertNotIn("fixture skill", rendered)
+        self.assertNotIn(str(self.target), rendered)
+        self.assertNotIn("state.db", rendered)
+
+    def test_invalid_edit_intent_records_a_specific_content_free_diagnostic(self) -> None:
+        result = ControllerRunner(
+            self.store, InvalidEditTransport(), target_root=self.target,
+        ).run_batch("batch_controller01")
+
+        self.assertEqual(result["controller_status"], "PARTIAL")
+        run_id = str(self.store.get_batch("batch_controller01")["items"][0]["child_run_id"])
+        diagnostic = next(
+            event["payload"] for event in self.store.list_events(run_id)
+            if event["event_type"] == "tui-child-output-diagnostic"
+        )
+        self.assertEqual(diagnostic["stage"], "proposal-draft-contract")
+        self.assertEqual(diagnostic["code"], "edit-old-text-not-found")
+        self.assertNotIn("absent fixture text", json.dumps(diagnostic, sort_keys=True))
 
     def test_dispatch_failure_blocks_only_the_failed_run_and_continues_independent_runs(self) -> None:
         transport = FakeTransport(fail_first=True)

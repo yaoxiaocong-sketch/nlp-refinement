@@ -122,10 +122,30 @@ TUI_CHILD_OUTPUT_DIAGNOSTIC_STAGES = {
     "json-decode", "top-level", "review-contract", "proposal-draft-contract",
     "assessment-contract", "final-proposal-ingest",
 }
+UNIFIED_DIFF_DIAGNOSTIC_CODES = frozenset({
+    "unified-diff-invalid",
+    "unified-diff-malformed-hunk-header",
+    "unified-diff-invalid-no-newline-marker",
+    "unified-diff-invalid-hunk-content",
+    "unified-diff-hunk-count-exceeds-header",
+    "unified-diff-hunk-count-mismatch",
+    "unified-diff-exceeds-size-limit",
+    "unified-diff-contains-nul",
+    "unified-diff-missing-final-newline",
+    "unified-diff-missing-file-headers",
+    "unified-diff-missing-hunk",
+    "unified-diff-missing-file-block",
+})
 TUI_CHILD_OUTPUT_DIAGNOSTIC_CODES = {
     "invalid-json", "top-level-not-object", "missing-fields", "unexpected-fields",
     "field-set-mismatch", "type-or-value-constraint", "contract-rejected",
-}
+    "unsupported-schema-or-phase", "field-value-constraint", "no-target-write-attestation-false",
+    "handoff-binding-mismatch", "proposal-coverage-mismatch", "handoff-invariant-mapping-invalid",
+    "finding-reference-invalid", "evidence-binding-mismatch", "authorization-basis-invalid",
+    "target-invariant-missing",
+    "edit-target-reference-mismatch", "edit-old-text-not-found", "edit-old-text-ambiguous",
+    "edit-noop", "edit-overlap", "generated-diff-invalid", "generated-diff-mismatch",
+} | UNIFIED_DIFF_DIAGNOSTIC_CODES
 
 
 def validate_finding_classification(subject_kind: str, evidence_plane: str, category: str) -> None:
@@ -556,6 +576,20 @@ class StateStore:
                 """
             ).fetchall()
         return [self.get_batch(str(row["batch_id"])) for row in rows]
+
+    def batch_ids_for_run_ids(self, run_ids: list[str]) -> list[str]:
+        """Return retained Batch ids containing any supplied child run, without mutation."""
+        if not run_ids:
+            return []
+        if any(not isinstance(run_id, str) or not run_id for run_id in run_ids):
+            raise ValueError("run ids are invalid")
+        placeholders = ", ".join("?" for _ in run_ids)
+        with self._connection() as connection:
+            rows = connection.execute(
+                f"SELECT DISTINCT batch_id FROM batch_items WHERE child_run_id IN ({placeholders}) ORDER BY batch_id",
+                run_ids,
+            ).fetchall()
+        return [str(row["batch_id"]) for row in rows]
 
     def list_batch_events(self, batch_id: str) -> list[dict[str, Any]]:
         """Return the content-free audit events for one retained Batch."""

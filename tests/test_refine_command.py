@@ -121,7 +121,7 @@ class RefineCommandTests(unittest.TestCase):
         rendered = json.loads(proposer.stdout)
         self.assertEqual(rendered["command"], "tui-child-contract")
         self.assertEqual(rendered["child_contract"]["role"], "proposer")
-        self.assertEqual(rendered["child_contract"]["output_schema"], "proposal-draft/v1")
+        self.assertEqual(rendered["child_contract"]["output_schema"], "proposal-draft/v2")
         self.assertTrue(rendered["no_model_call_attestation"])
         self.assertTrue(rendered["no_target_write_attestation"])
         self.assertFalse((self.state_root / "state.db").exists())
@@ -460,7 +460,7 @@ class RefineCommandTests(unittest.TestCase):
         ]
         fixture = json.loads((ROOT / "fixtures/v6/patch-proposal-result.json").read_text(encoding="utf-8"))
         draft = {
-            "schema_version": "proposal-draft/v1",
+            "schema_version": "proposal-draft/v2",
             "phase_name": "proposal-draft",
             "proposer_id": "fixture-proposer",
             "summary": fixture["summary"],
@@ -471,6 +471,10 @@ class RefineCommandTests(unittest.TestCase):
         }
         draft["proposals"][0]["finding_id"] = handoff["open_finding_ids"][0]
         draft["proposals"][0]["causal_evidence_refs"] = [handoff["review_artifact_id"]]
+        draft["proposals"][0].pop("unified_diff")
+        draft["proposals"][0]["target_reference"] = handoff["artifact_relative_path"]
+        draft["proposals"][0]["exact_old_text"] = handoff["artifact_model_view"]
+        draft["proposals"][0]["replacement_text"] = handoff["artifact_model_view"] + "# replacement\n"
         scratch = self.create_tui_scratch(run_id)
         draft_file = scratch / "proposal-draft.json"
         draft_file.write_text(json.dumps(draft), encoding="utf-8")
@@ -483,7 +487,8 @@ class RefineCommandTests(unittest.TestCase):
 
         self.assertEqual(assessment_handoff.returncode, 0, assessment_handoff.stderr)
         rendered_handoff = json.loads(assessment_handoff.stdout)["proposal_assessment_handoff"]
-        self.assertEqual(rendered_handoff["proposal_draft"], draft)
+        self.assertIn("unified_diff", rendered_handoff["proposal_draft"]["proposals"][0])
+        self.assertIn("exact_old_text", rendered_handoff["proposal_draft"]["proposals"][0])
         self.assertEqual(rendered_handoff["artifact_model_view"], "# rules\n")
         self.assertEqual(StateStore(self.state_root / "state.db").list_artifacts(run_id), before_artifacts)
         assessment = {
@@ -561,7 +566,7 @@ class RefineCommandTests(unittest.TestCase):
         )["proposal_handoff"]
         fixture = json.loads((ROOT / "fixtures/v6/patch-proposal-result.json").read_text(encoding="utf-8"))
         draft = {
-            "schema_version": "proposal-draft/v1",
+            "schema_version": "proposal-draft/v2",
             "phase_name": "proposal-draft",
             "proposer_id": "fixture-proposer",
             "summary": fixture["summary"],
@@ -572,6 +577,10 @@ class RefineCommandTests(unittest.TestCase):
         }
         draft["proposals"][0]["finding_id"] = handoff["open_finding_ids"][0]
         draft["proposals"][0]["causal_evidence_refs"] = [handoff["review_artifact_id"]]
+        draft["proposals"][0].pop("unified_diff")
+        draft["proposals"][0]["target_reference"] = handoff["artifact_relative_path"]
+        draft["proposals"][0]["exact_old_text"] = handoff["artifact_model_view"]
+        draft["proposals"][0]["replacement_text"] = handoff["artifact_model_view"] + "# replacement\n"
         target_draft = self.target / ".proposal-draft.json"
         target_draft.write_text(json.dumps(draft), encoding="utf-8")
         rejected_draft = self.invoke(
@@ -837,6 +846,10 @@ class RefineCommandTests(unittest.TestCase):
         self.assertEqual(first_preview_command.returncode, 0, first_preview_command.stderr)
         first_preview = json.loads(first_preview_command.stdout)
         self.assertEqual(first_preview["actions"], [{"action": "purge-run", "run_id": first_child}])
+        report_dir = self.state_root / "reports"
+        report_dir.mkdir(mode=0o700)
+        report_path = report_dir / f"{batch['batch_id']}.md"
+        report_path.write_text("accepted report content", encoding="utf-8")
         first_sweep = self.invoke(
             "retention-sweep",
             "--confirm-plan-hash",
@@ -845,7 +858,10 @@ class RefineCommandTests(unittest.TestCase):
             str(retention_now),
         )
         self.assertEqual(first_sweep.returncode, 0, first_sweep.stderr)
-        self.assertEqual(json.loads(first_sweep.stdout)["actions"], first_preview["actions"])
+        first_sweep_result = json.loads(first_sweep.stdout)
+        self.assertEqual(first_sweep_result["actions"], first_preview["actions"])
+        self.assertEqual(first_sweep_result["removed_report_batch_ids"], [batch["batch_id"]])
+        self.assertFalse(report_path.exists())
 
         partial_status = self.invoke("batch-status", "--batch-id", batch["batch_id"])
         self.assertEqual(partial_status.returncode, 0, partial_status.stderr)

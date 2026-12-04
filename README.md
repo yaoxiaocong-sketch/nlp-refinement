@@ -12,9 +12,13 @@ The same commands back the Codex Plugin Skill `$nlp-review-propose`. Bare invoca
 
 One batch role reviews the snapshot-bound items. The next role receives validated findings and proposes precise edits. An independent assessor sees the committed draft, original evidence and snapshot. The foreground CLI runs a fresh Codex exec context for each phase. The root checks the response, current files and ledger before advancing. Execution permissions come from the invoking environment.
 
+If Codex reports a context limit, the controller records `model-context-limit` and stops before the next role. Use `status` to see the failing role, member count and prompt bytes. For a multi-file group, `resume` halves the maximum member count for that role and continues from committed records under the same contract. Further explicit limit failures can reduce it again. A single-file limit identifies the path: if the maintainer chooses to shorten or reorganize that asset, run `resume` to record its changed snapshot and finish pending work, then `start` to review the new snapshot.
+
+For proposals and assessments, each response identifies the dispatched artifact with an attempt-specific member reference and each finding with its finding ID. The root binds the snapshot, review, path and exact draft from the dispatch receipt. The proposer supplies the edit and its rationale. The assessor supplies eight component scores, a recommendation and a reason per finding. The root validates the score ranges, sums the scores and enforces the minimums for a positive recommendation. A high score still permits an independent negative recommendation.
+
 Read the three Markdown report paths returned in the final result. Run `nlp-refinement-controller reports BATCH_ID` to rebuild them from the project's ledger. Each report retains the accepted evidence, changes or assessment. A rejection includes a diagnostic; resume explicitly retries the unfinished stage. The no_target_write_attestation describes the human-only protocol. A person decides whether to apply and test any proposed edit.
 
-The two entry points share owner-local state under `~/.codex/nlp-refinement-batch-exec`. Set `NLP_REFINEMENT_STATE_ROOT` for an alternate location outside the target (the controller-specific override also applies to both commands). Old development ledgers require an explicit reset or a new location. See [the integration criteria](docs/WORKFLOW_INTEGRATION_ACCEPTANCE.md).
+The two entry points share owner-local state under `~/.codex/nlp-refinement-batch-exec-v2`. Set `NLP_REFINEMENT_STATE_ROOT` for an alternate location outside the target (the controller-specific override also applies to both commands). Old development ledgers require an explicit reset or a new location. See [the integration criteria](docs/WORKFLOW_INTEGRATION_ACCEPTANCE.md).
 
 ## Installation and verification
 

@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "nlp-refinement-cli",
-  "version": "0.17.0rc1",
+  "version": "0.17.0rc7",
   "description": "Durable-local, review-only refinement for natural-language-programming artifacts.",
   "extensions": {
     "com.openai": {
@@ -10,7 +10,7 @@
       "interface": {
         "displayName": "NLP-refinement",
         "shortDescription": "Bounded and auditable refinement loops",
-        "longDescription": "Guides a durable-local foreground-controller review, proposal, and independent assessment workflow through the separately installed NLP-refinement CLI. It validates v5 NL-artifact reviews and human-only proposals while preserving SQLite receipts; it never applies or tests a target change.",
+        "longDescription": "Guides a durable-local foreground-controller review, proposal, and independent assessment workflow through the separately installed NLP-refinement CLI. It validates v6 NL-artifact reviews and human-only proposals while preserving SQLite receipts; it never applies or tests a target change.",
         "defaultPrompt": [
           "Use $nlp-review-propose to choose a human-only NLP-refinement action."
         ]

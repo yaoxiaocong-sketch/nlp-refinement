@@ -258,7 +258,15 @@ def _batch_view(store, batch, write):
     links = reports(store.database_path.parent, batch["batch_id"], summaries, write=write)
     for summary in summaries:
         del summary["records"]
-    return {"batch_id": batch["batch_id"], "status": batch["status"], "workflow_status": status,
+    rejection = {}
+    if last.get("event_type") == "phase-rejected":
+        receipt = last["payload"]
+        detail = receipt.get("diagnostic_detail", {})
+        member = next((s for s in summaries if s["run_id"] == detail.get("run_id")), None)
+        rejection = {"diagnostic": receipt["diagnostic"], "diagnostic_detail": dict(detail)}
+        if member:
+            rejection["diagnostic_detail"]["relative_path"] = member["relative_path"]
+    return {**rejection, "batch_id": batch["batch_id"], "status": batch["status"], "workflow_status": status,
             "artifact_summaries": summaries, "reports": links, "last_event": last}
 
 

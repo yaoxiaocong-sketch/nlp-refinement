@@ -34,6 +34,8 @@ SCORE_LIMITS = {
     "coverage": 20, "causal": 20, "scope": 15, "verification": 15,
     "regression": 10, "evidence": 10, "alternatives": 5, "clarity": 5,
 }
+RECOMMEND_MIN_TOTAL = 70
+RECOMMEND_MIN_SCORES = {"causal": 12, "verification": 10, "evidence": 7}
 MAX_DIFF_BYTES = 64 * 1024
 
 
@@ -186,6 +188,16 @@ def validate_unified_diff(value: str) -> None:
         )
 
 
+def scorecard_total(scores: Any) -> int:
+    if not isinstance(scores, dict) or set(scores) != set(SCORE_LIMITS):
+        raise PatchProposalInputError("proposal assessment scores must contain the complete scorecard", diagnostic_code="assessment-scorecard-fields")
+    for dimension, maximum in SCORE_LIMITS.items():
+        score = scores[dimension]
+        if not isinstance(score, int) or isinstance(score, bool) or not 0 <= score <= maximum:
+            raise PatchProposalInputError(f"proposal assessment {dimension} score is invalid", diagnostic_code="assessment-score-out-of-range")
+    return sum(scores.values())
+
+
 def _validate_assessment(value: Any, proposer_id: str) -> None:
     if not isinstance(value, dict) or set(value) != REQUIRED_ASSESSMENT:
         raise PatchProposalInputError("proposal assessment has unexpected or missing fields")
@@ -197,13 +209,7 @@ def _validate_assessment(value: Any, proposer_id: str) -> None:
         isinstance(reference, str) and reference for reference in value["evidence_refs"]
     ):
         raise PatchProposalInputError("proposal assessment evidence_refs must be a non-empty string array")
-    if not isinstance(value["scores"], dict) or set(value["scores"]) != set(SCORE_LIMITS):
-        raise PatchProposalInputError("proposal assessment scores must contain the complete scorecard")
-    for dimension, maximum in SCORE_LIMITS.items():
-        score = value["scores"][dimension]
-        if not isinstance(score, int) or isinstance(score, bool) or not 0 <= score <= maximum:
-            raise PatchProposalInputError(f"proposal assessment {dimension} score is invalid")
-    total = sum(value["scores"].values())
+    total = scorecard_total(value["scores"])
     if value["total_score"] != total:
         raise PatchProposalInputError("proposal assessment total_score must equal scorecard sum")
     if value["recommendation"] not in {"recommend", "needs-user-decision", "not-recommended"}:
@@ -211,12 +217,11 @@ def _validate_assessment(value: Any, proposer_id: str) -> None:
     if value["runtime_effectiveness"] != "unverified":
         raise PatchProposalInputError("proposal assessment runtime_effectiveness must remain unverified")
     if value["recommendation"] == "recommend" and (
-        total < 70
-        or value["scores"]["causal"] < 12
-        or value["scores"]["verification"] < 10
-        or value["scores"]["evidence"] < 7
+        total < RECOMMEND_MIN_TOTAL
+        or any(value["scores"][key] < minimum for key, minimum in RECOMMEND_MIN_SCORES.items())
     ):
-        raise PatchProposalInputError("recommendation requires the minimum evidence-backed score thresholds")
+        raise PatchProposalInputError("recommendation requires the minimum evidence-backed score thresholds",
+                                     diagnostic_code="assessment-recommendation-below-threshold")
 
 
 def validate_patch_proposal(result: dict[str, Any]) -> None:

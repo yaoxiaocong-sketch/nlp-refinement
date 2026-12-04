@@ -2,7 +2,7 @@
 """Explicit, hash-pinned bootstrap for the separately distributed local CLI.
 
 This script is intentionally independent from the Python package it installs.
-It performs no installation unless the caller passes ``--apply``.
+It performs no installation until the caller supplies the confirmed plan digest on apply.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import shutil
 import site
 import subprocess
 import sys
+import sysconfig
 import tempfile
 from typing import Any, Callable, Mapping
 from urllib.parse import urlparse
@@ -178,7 +179,10 @@ def _release_is_compatible(release: dict[str, object], plugin: tuple[str, str]) 
 
 
 def _run_command(command: list[str]) -> None:
-    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Keep pip's destination on the user scheme displayed in the confirmed plan.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PIP_")}
+    env.update(PIP_CONFIG_FILE=os.devnull, PYTHONUSERBASE=str(Path(site.getuserbase()).resolve()))
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
 
 
 def _read_runtime_identity(executable: Path) -> Mapping[str, Any]:
@@ -232,7 +236,7 @@ def _controller_identity_is_compatible(identity: Mapping[str, Any], *, executabl
 
 
 def _user_scripts_dir() -> Path:
-    return Path(site.USER_BASE) / ("Scripts" if os.name == "nt" else "bin")
+    return Path(sysconfig.get_path("scripts", scheme=sysconfig.get_preferred_scheme("user")))
 
 
 def run(
@@ -241,12 +245,15 @@ def run(
     release_manifest_sha256: str,
     plugin_manifest: Path,
     apply: bool,
+    confirmed_plan_sha256: str | None = None,
     download: Callable[[str, int], bytes] = _download,
     run_command: Callable[[list[str]], None] = _run_command,
     read_runtime_identity: Callable[[Path], Mapping[str, Any]] = _read_runtime_identity,
     script_dir: Path | None = None,
 ) -> dict[str, object]:
     """Prepare or apply an installation without accepting unpinned sources."""
+    if apply and not _is_sha256(confirmed_plan_sha256):
+        return _blocked("INSTALL_PLAN_CONFIRMATION_REQUIRED")
     if sys.version_info < (3, 11):
         return _blocked("PYTHON_TOO_OLD")
     if not _is_https(release_manifest_url):
@@ -280,18 +287,36 @@ def run(
     wheel_sha256 = wheel["sha256"]
     wheel_size = wheel["size_bytes"]
     assert isinstance(wheel_url, str) and isinstance(wheel_sha256, str) and isinstance(wheel_size, int)
+    expected_dir = (script_dir or _user_scripts_dir()).resolve()
+    executable = os.path.abspath(sys.executable)
     plan = {
-        "status": "PLAN_READY",
+        "schema_version": "nlp-refinement-install-plan/v1",
+        "plugin_manifest": str(plugin_manifest.resolve()),
+        "release_manifest_url": release_manifest_url,
+        "release_manifest_sha256": release_manifest_sha256,
+        "wheel_url": wheel_url,
+        "wheel_size": wheel_size,
+        "requires_python": release["requires_python"],
+        "python_executable": executable,
+        "python_realpath": os.path.realpath(executable),
+        "python_version": sys.version.split()[0],
+        "python_prefix": str(Path(sys.prefix).resolve()),
+        "user_base": str(Path(site.getuserbase()).resolve()),
+        "user_site": str(Path(site.getusersitepackages()).resolve()),
+        "scripts_dir": str(expected_dir),
         "cli_version": version,
         "plugin_version": plugin[1],
         "package_name": PACKAGE_NAME,
         "commands": list(release_commands),
         "wheel_sha256": wheel_sha256,
-        "requires_confirmation": True,
-        "next_action": "Rerun this same request with --apply only after the user confirms this exact version and hash.",
     }
+    encoded = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    plan_sha256 = hashlib.sha256(encoded).hexdigest()
     if not apply:
-        return plan
+        return {**plan, "status": "PLAN_READY", "requires_confirmation": True, "plan_sha256": plan_sha256,
+                "next_action": "After confirmation, rerun with --apply --confirmed-plan-sha256 <plan_sha256>."}
+    if confirmed_plan_sha256 != plan_sha256:
+        return _blocked("INSTALL_PLAN_CHANGED", completed=["release-manifest-verified"])
 
     try:
         wheel_bytes = download(wheel_url, wheel_size)
@@ -312,7 +337,7 @@ def run(
         wheel_path.write_bytes(wheel_bytes)
         try:
             run_command([
-                sys.executable,
+                executable,
                 "-m",
                 "pip",
                 "install",
@@ -325,7 +350,6 @@ def run(
         except Exception:
             return _blocked("PIP_INSTALL_FAILED", completed=["release-manifest-verified", "wheel-verified"])
 
-    expected_dir = script_dir or _user_scripts_dir()
     missing_scripts = [command for command in release_commands if not (expected_dir / command).is_file()]
     if missing_scripts:
         return {
@@ -366,6 +390,7 @@ def run(
         )
     return {
         "status": "INSTALLED",
+        "plan_sha256": plan_sha256,
         "cli_version": version,
         "plugin_version": plugin[1],
         "commands": list(release_commands),
@@ -380,12 +405,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--release-manifest-sha256", required=True)
     parser.add_argument("--plugin-manifest", type=Path, required=True)
     parser.add_argument("--apply", action="store_true", help="Install only after an explicit user confirmation.")
+    parser.add_argument("--confirmed-plan-sha256", help="Digest of the plan explicitly confirmed by the user.")
     args = parser.parse_args(argv)
     result = run(
         release_manifest_url=args.release_manifest_url,
         release_manifest_sha256=args.release_manifest_sha256,
         plugin_manifest=args.plugin_manifest,
         apply=args.apply,
+        confirmed_plan_sha256=args.confirmed_plan_sha256,
     )
     print(json.dumps(result, sort_keys=True))
     return 0 if result["status"] in {"PLAN_READY", "INSTALLED"} else 2

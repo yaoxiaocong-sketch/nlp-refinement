@@ -106,21 +106,25 @@ class RuntimeSetupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             plugin_root = self.write_plugin_root(Path(directory) / "plugin")
             bootstrap_result = {"status": "PLAN_READY", "requires_confirmation": True}
-            expected = {
-                "status": "PLAN_READY",
-                "requires_confirmation": True,
-                "release_manifest_url": f"https://github.com/example/nlp-refinement/releases/download/v{CLI_VERSION}/release.json",
-                "release_manifest_sha256": "a" * 64,
-            }
             with patch.object(self.module, "_command_version", side_effect=["0.8.2", None, None]), \
                  patch.object(self.module.bootstrap, "run", return_value=bootstrap_result) as bootstrap_run:
                 result = self.module.run(plugin_root=plugin_root, apply=False)
 
-        self.assertEqual(result, expected)
+        self.assertEqual(result, bootstrap_result)
         self.assertEqual(bootstrap_run.call_args.kwargs["release_manifest_url"], f"https://github.com/example/nlp-refinement/releases/download/v{CLI_VERSION}/release.json")
         self.assertEqual(bootstrap_run.call_args.kwargs["release_manifest_sha256"], "a" * 64)
         self.assertEqual(bootstrap_run.call_args.kwargs["plugin_manifest"], plugin_root / "plugin.json")
         self.assertFalse(bootstrap_run.call_args.kwargs["apply"])
+
+    def test_setup_apply_forwards_exact_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            plugin_root = self.write_plugin_root(Path(directory) / "plugin")
+            with patch.object(self.module.shutil, "which", return_value=None), patch.object(
+                self.module.bootstrap, "run", return_value={"status": "BLOCKED"}
+            ) as bootstrap_run:
+                self.module.run(plugin_root=plugin_root, apply=True, confirmed_plan_sha256="c" * 64)
+            self.assertEqual(bootstrap_run.call_args.kwargs["confirmed_plan_sha256"], "c" * 64)
+            self.assertTrue(bootstrap_run.call_args.kwargs["apply"])
 
     def test_relative_or_incomplete_plugin_configuration_stops_without_bootstrap(self) -> None:
         result = self.module.run(plugin_root=Path("relative-plugin-root"), apply=False)

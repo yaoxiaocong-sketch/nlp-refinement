@@ -77,30 +77,26 @@ REDACTION_STATUSES = {"system-metadata", "caller-attested-redacted"}
 FINDING_SEVERITIES = {"P0", "P1", "P2", "P3"}
 FINDING_GATES = {"blocking", "needs-user-decision", "recordable-risk"}
 FINDING_STATUSES = {"open"}
-FINDING_SUBJECT_KINDS = {"nl_artifact", "nl_host_boundary"}
+FINDING_SCHEMA_VERSION = "ledger-finding/v2"
 FINDING_EVIDENCE_PLANES = {"static", "runtime", "hybrid"}
 FINDING_EVIDENCE_CONFIDENCE = {"E1-inferred", "E2-direct", "E3-corroborated"}
 FINDING_IMPACT_SCOPES = {
     "single-artifact", "cross-artifact", "core-workflow", "durable-state", "security-boundary",
 }
 FINDING_CLAIM_STATUSES = {"inferred", "direct-static", "observed-runtime", "corroborated"}
-STATIC_ONLY_CATEGORIES = {
-    "format_and_encoding",
-    "schema_contract",
-    "layout_and_discovery",
-    "reference_integrity",
-}
-ARTIFACT_CATEGORIES = STATIC_ONLY_CATEGORIES | {
-    "semantic_workflow",
-    "safety_and_governance",
-    "verification_design",
-}
-HOST_BOUNDARY_CATEGORIES = {
-    "load_and_discovery",
-    "instruction_adherence",
-    "state_behavior",
-    "outcome_verification",
-    "safety_behavior",
+CATEGORY_EVIDENCE_PLANES = {
+    "format_and_encoding": ("static",),
+    "schema_contract": ("static",),
+    "layout_and_discovery": ("static",),
+    "reference_integrity": ("static",),
+    "semantic_workflow": ("static", "hybrid"),
+    "safety_and_governance": ("static", "hybrid"),
+    "verification_design": ("static", "hybrid"),
+    "load_and_discovery": ("runtime", "hybrid"),
+    "instruction_adherence": ("runtime", "hybrid"),
+    "state_behavior": ("runtime", "hybrid"),
+    "outcome_verification": ("runtime", "hybrid"),
+    "safety_behavior": ("runtime", "hybrid"),
 }
 RUN_STATES = {
     "DRAFT", "READY", "TRIAGING", "AWAITING_HUMAN", "SNAPSHOT_STALE",
@@ -123,24 +119,21 @@ UNIFIED_DIFF_DIAGNOSTIC_CODES = frozenset({
 })
 
 
-def validate_finding_classification(subject_kind: str, evidence_plane: str, category: str) -> None:
-    """Validate the v5 NL-review taxonomy without accepting support-code findings."""
-    if subject_kind not in FINDING_SUBJECT_KINDS:
-        raise ValueError("finding subject_kind is invalid")
-    if evidence_plane not in FINDING_EVIDENCE_PLANES:
-        raise ValueError("finding evidence_plane is invalid")
-    if subject_kind == "nl_artifact":
-        if category not in ARTIFACT_CATEGORIES:
-            raise ValueError("finding category is invalid for nl_artifact")
-        if category in STATIC_ONLY_CATEGORIES and evidence_plane != "static":
-            raise ValueError("static NL artifact category requires static evidence")
-        if category not in STATIC_ONLY_CATEGORIES and evidence_plane not in {"static", "hybrid"}:
-            raise ValueError("NL artifact semantic category requires static or hybrid evidence")
-        return
-    if category not in HOST_BOUNDARY_CATEGORIES:
-        raise ValueError("finding category is invalid for nl_host_boundary")
-    if evidence_plane not in {"runtime", "hybrid"}:
-        raise ValueError("nl_host_boundary category requires runtime or hybrid evidence")
+class FindingRuleError(ValueError):
+    """A controller-defined field and rule, safe to include in a diagnostic."""
+
+    def __init__(self, field, rule):
+        self.field = field
+        self.rule = rule
+        super().__init__(rule)
+
+
+def validate_finding_classification(evidence_plane: str, category: str) -> None:
+    allowed = CATEGORY_EVIDENCE_PLANES.get(category) if isinstance(category, str) else None
+    if allowed is None:
+        raise FindingRuleError("category", "unknown finding category")
+    if evidence_plane not in allowed:
+        raise FindingRuleError("evidence_plane", f"{category} requires {' or '.join(allowed)} evidence")
 
 
 def validate_finding_assessment(
@@ -153,38 +146,39 @@ def validate_finding_assessment(
 ) -> None:
     """Keep impact severity, evidence confidence, and workflow gate independent but coherent."""
     if evidence_confidence not in FINDING_EVIDENCE_CONFIDENCE:
-        raise ValueError("finding evidence_confidence is invalid")
+        raise FindingRuleError("evidence_confidence", "finding evidence_confidence is invalid")
     if impact_scope not in FINDING_IMPACT_SCOPES:
-        raise ValueError("finding impact_scope is invalid")
+        raise FindingRuleError("impact_scope", "finding impact_scope is invalid")
     if claim_status not in FINDING_CLAIM_STATUSES:
-        raise ValueError("finding claim_status is invalid")
+        raise FindingRuleError("claim_status", "finding claim_status is invalid")
     if evidence_confidence == "E1-inferred" and claim_status != "inferred":
-        raise ValueError("E1-inferred evidence requires inferred claim_status")
+        raise FindingRuleError("claim_status", "E1-inferred evidence requires inferred claim_status")
     if evidence_confidence == "E2-direct":
         if claim_status == "direct-static" and evidence_plane not in {"static", "hybrid"}:
-            raise ValueError("direct-static claim_status requires static or hybrid evidence")
+            raise FindingRuleError("evidence_plane", "direct-static claim_status requires static or hybrid evidence")
         if claim_status == "observed-runtime" and evidence_plane not in {"runtime", "hybrid"}:
-            raise ValueError("observed-runtime claim_status requires runtime or hybrid evidence")
+            raise FindingRuleError("evidence_plane", "observed-runtime claim_status requires runtime or hybrid evidence")
         if claim_status not in {"direct-static", "observed-runtime"}:
-            raise ValueError("E2-direct evidence requires a direct-static or observed-runtime claim_status")
+            raise FindingRuleError("claim_status", "E2-direct evidence requires a direct-static or observed-runtime claim_status")
     if evidence_confidence == "E3-corroborated" and (
         claim_status != "corroborated" or evidence_plane != "hybrid"
     ):
-        raise ValueError("E3-corroborated evidence requires corroborated claim_status and hybrid evidence")
+        field = "claim_status" if claim_status != "corroborated" else "evidence_plane"
+        raise FindingRuleError(field, "E3-corroborated evidence requires corroborated claim_status and hybrid evidence")
     if severity == "P0":
         if effective_gate != "blocking":
-            raise ValueError("P0 requires blocking gate")
+            raise FindingRuleError("effective_gate", "P0 requires blocking gate")
         if evidence_confidence == "E1-inferred":
-            raise ValueError("P0 requires direct or corroborated evidence")
+            raise FindingRuleError("evidence_confidence", "P0 requires direct or corroborated evidence")
     elif severity == "P1":
         if effective_gate == "recordable-risk":
-            raise ValueError("P1 cannot use recordable-risk gate")
+            raise FindingRuleError("effective_gate", "P1 cannot use recordable-risk gate")
     elif severity == "P2":
         if effective_gate == "blocking":
-            raise ValueError("P2 cannot use blocking gate")
+            raise FindingRuleError("effective_gate", "P2 cannot use blocking gate")
     elif severity == "P3":
         if effective_gate != "recordable-risk":
-            raise ValueError("P3 requires recordable-risk gate")
+            raise FindingRuleError("effective_gate", "P3 requires recordable-risk gate")
 
 ALLOWED_TRANSITIONS = {
     "DRAFT": {"READY"},
@@ -267,6 +261,7 @@ class StateStore:
             connection.execute("PRAGMA foreign_keys = ON")
             connection.executescript(
                 """
+                PRAGMA user_version = 2;
                 CREATE TABLE IF NOT EXISTS runs (
                     run_id TEXT PRIMARY KEY,
                     project_key TEXT NOT NULL,
@@ -876,7 +871,7 @@ class StateStore:
                 or any(
                     finding[field] != existing_finding[field]
                     for field in (
-                        "subject_kind", "evidence_plane", "category",
+                        "evidence_plane", "category",
                         "evidence_confidence", "impact_scope", "claim_status",
                     )
                 )
@@ -974,7 +969,7 @@ class StateStore:
                         or any(
                             finding[field] != existing_finding[field]
                             for field in (
-                                "subject_kind", "evidence_plane", "category",
+                                "evidence_plane", "category",
                                 "evidence_confidence", "impact_scope", "claim_status",
                             )
                         )
@@ -1372,6 +1367,12 @@ class StateStore:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         try:
+            version, has_phases = connection.execute(
+                "SELECT user_version, EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='phase_records') "
+                "FROM pragma_user_version"
+            ).fetchone()
+            if version != 2 and (version != 0 or has_phases):
+                raise StateStoreError("STATE_RESET_REQUIRED: select a fresh state directory")
             yield connection
         finally:
             connection.close()
@@ -1450,7 +1451,7 @@ class StateStore:
         required = {
             "schema_version", "finding_id", "run_id", "fingerprint", "origin_severity",
             "effective_gate", "status", "invariant_id", "evidence_refs", "repeat_count",
-            "last_probe", "accepted_risk_decision_ref", "subject_kind", "evidence_plane", "category",
+            "last_probe", "accepted_risk_decision_ref", "evidence_plane", "category",
             "evidence_confidence", "impact_scope", "claim_status",
         }
         missing = required - set(finding)
@@ -1463,7 +1464,7 @@ class StateStore:
             raise ValueError("finding run_id must match target run")
         if finding["origin_severity"] not in FINDING_SEVERITIES:
             raise ValueError("finding origin_severity is invalid")
-        if finding["schema_version"] != LEDGER_SCHEMA_VERSION:
+        if finding["schema_version"] != FINDING_SCHEMA_VERSION:
             raise ValueError("finding schema_version is invalid")
         if finding["effective_gate"] not in FINDING_GATES:
             raise ValueError("finding effective_gate is invalid")
@@ -1484,7 +1485,6 @@ class StateStore:
         if not isinstance(finding["accepted_risk_decision_ref"], str) or not finding["accepted_risk_decision_ref"]:
             raise ValueError("finding accepted_risk_decision_ref is invalid")
         validate_finding_classification(
-            str(finding["subject_kind"]),
             str(finding["evidence_plane"]),
             str(finding["category"]),
         )

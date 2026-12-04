@@ -146,6 +146,61 @@ class RuntimeBootstrapTests(unittest.TestCase):
 
         self.assertFalse(self.module._release_is_compatible(legacy, ("nlp-refinement-cli", "0.9.0")))
 
+    def test_apply_requires_matching_plan_before_fetching_wheel(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release_bytes = json.dumps(self.release).encode()
+            requests = []
+            def download(url, limit):
+                requests.append(url)
+                return release_bytes
+            args = dict(plugin_manifest=self.write_plugin_manifest(root),
+                        release_manifest_url="https://publisher.example.invalid/release.json",
+                        release_manifest_sha256=hashlib.sha256(release_bytes).hexdigest(),
+                        download=download, run_command=lambda _: self.fail("unexpected install"))
+            plan = self.module.run(apply=False, **args)
+            token = plan["plan_sha256"]
+            self.assertRegex(token, r"^[a-f0-9]{64}$")
+            self.assertEqual(self.module.run(apply=False, **args)["plan_sha256"], token)
+            for change in ({"script_dir": root / "moved"},
+                           {"release_manifest_url": "https://other.example.invalid/release.json"}):
+                blocked = self.module.run(apply=True, confirmed_plan_sha256=token, **(args | change))
+                self.assertEqual(blocked["code"], "INSTALL_PLAN_CHANGED")
+            with patch.object(sys, "executable", str(root / "another-python")):
+                blocked = self.module.run(apply=True, confirmed_plan_sha256=token, **args)
+                self.assertEqual(blocked["code"], "INSTALL_PLAN_CHANGED")
+            with patch.object(self.module.site, "getusersitepackages", return_value=str(root / "another-site")):
+                blocked = self.module.run(apply=True, confirmed_plan_sha256=token, **args)
+                self.assertEqual(blocked["code"], "INSTALL_PLAN_CHANGED")
+            self.release["wheel"]["sha256"] = "b" * 64
+            release_bytes = json.dumps(self.release).encode()
+            blocked = self.module.run(apply=True, confirmed_plan_sha256=token,
+                                      **(args | {"release_manifest_sha256": hashlib.sha256(release_bytes).hexdigest()}))
+            self.assertEqual(blocked["code"], "INSTALL_PLAN_CHANGED")
+            self.assertTrue(all(url.endswith("release.json") for url in requests))
+            requests.clear()
+            for value in (None, "invalid"):
+                blocked = self.module.run(apply=True, confirmed_plan_sha256=value, **args)
+                self.assertEqual(blocked["code"], "INSTALL_PLAN_CONFIRMATION_REQUIRED")
+            self.assertEqual(requests, [])
+
+    def test_pip_ignores_external_install_destinations(self) -> None:
+        with patch.dict(self.module.os.environ, {"PIP_TARGET": "/other", "PIP_PREFIX": "/elsewhere",
+                                                 "PIP_CONFIG_FILE": "/other.conf"}), patch.object(
+            self.module.subprocess, "run"
+        ) as launch:
+            self.module._run_command(["python", "-m", "pip"])
+        env = launch.call_args.kwargs["env"]
+        self.assertNotIn("PIP_TARGET", env)
+        self.assertNotIn("PIP_PREFIX", env)
+        self.assertEqual(env["PIP_CONFIG_FILE"], self.module.os.devnull)
+        self.assertEqual(env["PYTHONUSERBASE"], str(Path(self.module.site.getuserbase()).resolve()))
+
+    def apply_confirmed_plan(self, **kwargs):
+        plan = self.module.run(apply=False, **kwargs)
+        self.assertEqual(plan["status"], "PLAN_READY")
+        return self.module.run(apply=True, confirmed_plan_sha256=plan["plan_sha256"], **kwargs)
+
     def test_apply_refuses_a_release_manifest_with_the_wrong_pinned_hash(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -158,6 +213,7 @@ class RuntimeBootstrapTests(unittest.TestCase):
                 release_manifest_sha256="0" * 64,
                 plugin_manifest=manifest,
                 apply=True,
+                confirmed_plan_sha256="a" * 64,
                 download=lambda url, limit: json.dumps(self.release).encode("utf-8"),
                 run_command=lambda command: commands.append(command),
                 script_dir=script_dir,
@@ -179,14 +235,13 @@ class RuntimeBootstrapTests(unittest.TestCase):
                 return release_bytes if url.endswith(".json") else self.wheel_bytes
 
             with patch.object(self.module.shutil, "which", side_effect=lambda name: str(script_dir / name)):
-                result = self.module.run(
+                result = self.apply_confirmed_plan(
                     release_manifest_url="https://publisher.example.invalid/releases/0.9.0.json",
                     release_manifest_sha256=hashlib.sha256(release_bytes).hexdigest(),
                     plugin_manifest=manifest,
-                    apply=True,
                     download=download,
                     run_command=lambda command: commands.append(command),
-                read_runtime_identity=self.compatible_identity,
+                    read_runtime_identity=self.compatible_identity,
                     script_dir=script_dir,
                 )
 
@@ -207,14 +262,13 @@ class RuntimeBootstrapTests(unittest.TestCase):
             commands: list[list[str]] = []
 
             with patch.object(self.module.shutil, "which", side_effect=lambda name: str(script_dir / name)):
-                result = self.module.run(
+                result = self.apply_confirmed_plan(
                     release_manifest_url="https://publisher.example.invalid/releases/0.9.0.json",
                     release_manifest_sha256=hashlib.sha256(release_bytes).hexdigest(),
                     plugin_manifest=manifest,
-                    apply=True,
                     download=lambda url, limit: release_bytes if url.endswith(".json") else self.wheel_bytes,
                     run_command=lambda command: commands.append(command),
-                read_runtime_identity=self.compatible_identity,
+                    read_runtime_identity=self.compatible_identity,
                     script_dir=script_dir,
                 )
 
@@ -229,11 +283,10 @@ class RuntimeBootstrapTests(unittest.TestCase):
             release_bytes = json.dumps(self.release, sort_keys=True).encode("utf-8")
 
             with patch.object(self.module.shutil, "which", side_effect=lambda name: str(script_dir / name)):
-                result = self.module.run(
+                result = self.apply_confirmed_plan(
                     release_manifest_url="https://publisher.example.invalid/releases/0.9.0.json",
                     release_manifest_sha256=hashlib.sha256(release_bytes).hexdigest(),
                     plugin_manifest=manifest,
-                    apply=True,
                     download=lambda url, limit: release_bytes if url.endswith(".json") else self.wheel_bytes,
                     run_command=lambda command: None,
                     read_runtime_identity=lambda executable: {"schema_version": "nlp-refinement-runtime-identity/v1"},
@@ -254,11 +307,10 @@ class RuntimeBootstrapTests(unittest.TestCase):
             def download(url: str, limit: int) -> bytes:
                 return release_bytes if url.endswith(".json") else (b"x" * len(self.wheel_bytes))
 
-            result = self.module.run(
+            result = self.apply_confirmed_plan(
                 release_manifest_url="https://publisher.example.invalid/releases/0.9.0.json",
                 release_manifest_sha256=hashlib.sha256(release_bytes).hexdigest(),
                 plugin_manifest=manifest,
-                apply=True,
                 download=download,
                 run_command=lambda command: commands.append(command),
                 script_dir=script_dir,
@@ -282,11 +334,10 @@ class RuntimeBootstrapTests(unittest.TestCase):
             release_bytes = json.dumps(self.release, sort_keys=True).encode("utf-8")
             commands: list[list[str]] = []
 
-            result = self.module.run(
+            result = self.apply_confirmed_plan(
                 release_manifest_url="https://publisher.example.invalid/releases/0.9.0.json",
                 release_manifest_sha256=hashlib.sha256(release_bytes).hexdigest(),
                 plugin_manifest=manifest,
-                apply=True,
                 download=lambda url, limit: release_bytes if url.endswith(".json") else wrong_wheel,
                 run_command=lambda command: commands.append(command),
                 script_dir=script_dir,
@@ -305,11 +356,10 @@ class RuntimeBootstrapTests(unittest.TestCase):
             release_bytes = json.dumps(self.release, sort_keys=True).encode("utf-8")
             commands: list[list[str]] = []
 
-            result = self.module.run(
+            result = self.apply_confirmed_plan(
                 release_manifest_url="https://publisher.example.invalid/releases/0.9.0.json",
                 release_manifest_sha256=hashlib.sha256(release_bytes).hexdigest(),
                 plugin_manifest=manifest,
-                apply=True,
                 download=lambda url, limit: release_bytes if url.endswith(".json") else self.wheel_bytes,
                 run_command=lambda command: commands.append(command),
                 script_dir=script_dir,
@@ -355,11 +405,10 @@ class RuntimeBootstrapTests(unittest.TestCase):
             release_bytes = json.dumps(self.release, sort_keys=True).encode("utf-8")
 
             with patch.object(self.module.shutil, "which", side_effect=lambda name: str(stale_dir / name)):
-                result = self.module.run(
+                result = self.apply_confirmed_plan(
                     release_manifest_url="https://publisher.example.invalid/releases/0.9.0.json",
                     release_manifest_sha256=hashlib.sha256(release_bytes).hexdigest(),
                     plugin_manifest=manifest,
-                    apply=True,
                     download=lambda url, limit: release_bytes if url.endswith(".json") else self.wheel_bytes,
                     run_command=lambda command: None,
                     script_dir=script_dir,

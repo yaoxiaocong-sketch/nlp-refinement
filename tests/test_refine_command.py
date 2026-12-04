@@ -532,7 +532,6 @@ class RefineCommandTests(unittest.TestCase):
         gate: str = "blocking",
         invariant: str = "I-REVIEW",
         probe: str = "review-probe-001",
-        subject_kind: str = "nl_artifact",
         evidence_plane: str = "static",
         category: str = "format_and_encoding",
         evidence_confidence: str = "E2-direct",
@@ -545,7 +544,7 @@ class RefineCommandTests(unittest.TestCase):
         result.write_text(
             json.dumps(
                 {
-                    "schema_version": "5.0",
+                    "schema_version": "6.0",
                     "phase_name": "review",
                     "reviewer_id": "fixture-reviewer",
                     "summary": "Review result from a controlled fixture.",
@@ -556,7 +555,6 @@ class RefineCommandTests(unittest.TestCase):
                             "effective_gate": gate,
                             "invariant_id": invariant,
                             "last_probe": probe,
-                            "subject_kind": subject_kind,
                             "evidence_plane": evidence_plane,
                             "category": category,
                             "evidence_confidence": evidence_confidence,
@@ -736,8 +734,8 @@ class RefineCommandTests(unittest.TestCase):
         self.assertEqual(artifacts[-1]["kind"], "review")
         self.assertEqual(artifacts[-1]["redaction_status"], "caller-attested-redacted")
         finding = StateStore(self.state_root / "state.db").list_findings(str(started["run_id"]))[0]
-        self.assertEqual(finding["schema_version"], "tui-ledger/v1")
-        self.assertEqual(finding["subject_kind"], "nl_artifact")
+        self.assertEqual(finding["schema_version"], "ledger-finding/v2")
+        self.assertNotIn("subject_kind", finding)
         self.assertEqual(finding["evidence_plane"], "static")
         self.assertEqual(finding["category"], "format_and_encoding")
         self.assertEqual(finding["evidence_confidence"], "E2-direct")
@@ -773,7 +771,6 @@ class RefineCommandTests(unittest.TestCase):
     def test_review_rejects_runtime_category_with_static_only_evidence_without_writing(self) -> None:
         started = self.start()
         result_file = self.write_review_result(
-            subject_kind="nl_host_boundary",
             evidence_plane="static",
             category="instruction_adherence",
         )
@@ -781,7 +778,7 @@ class RefineCommandTests(unittest.TestCase):
         completed = self.review(str(started["run_id"]), result_file)
 
         self.assertEqual(completed.returncode, 2)
-        self.assertIn("nl_host_boundary", completed.stderr)
+        self.assertIn("requires runtime or hybrid evidence", completed.stderr)
         store = StateStore(self.state_root / "state.db")
         self.assertEqual(store.get_run(str(started["run_id"]))["state"], "READY")
         self.assertEqual(store.list_findings(str(started["run_id"])), [])
@@ -792,7 +789,6 @@ class RefineCommandTests(unittest.TestCase):
         completed = self.review(
             str(started["run_id"]),
             self.write_review_result(
-                subject_kind="nl_host_boundary",
                 evidence_plane="runtime",
                 category="instruction_adherence",
                 claim_status="observed-runtime",
@@ -802,8 +798,8 @@ class RefineCommandTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         finding = StateStore(self.state_root / "state.db").list_findings(str(started["run_id"]))[0]
         self.assertEqual(
-            (finding["subject_kind"], finding["evidence_plane"], finding["category"]),
-            ("nl_host_boundary", "runtime", "instruction_adherence"),
+            (finding["evidence_plane"], finding["category"]),
+            ("runtime", "instruction_adherence"),
         )
 
     def test_review_rejects_legacy_v2_result_without_writing(self) -> None:
@@ -833,11 +829,11 @@ class RefineCommandTests(unittest.TestCase):
             2,
             lease["token"],
             {
-                "schema_version": "tui-ledger/v1", "finding_id": "F-001", "run_id": str(started["run_id"]),
+                "schema_version": "ledger-finding/v2", "finding_id": "F-001", "run_id": str(started["run_id"]),
                 "fingerprint": "a" * 64, "origin_severity": "P1", "effective_gate": "blocking",
                 "status": "open", "invariant_id": "I-REVIEW", "evidence_refs": [artifact["artifact_id"]],
                 "repeat_count": 0, "last_probe": "review-probe-001",
-                "subject_kind": "nl_artifact", "evidence_plane": "static", "category": "format_and_encoding",
+                "evidence_plane": "static", "category": "format_and_encoding",
                 "evidence_confidence": "E2-direct", "impact_scope": "single-artifact", "claim_status": "direct-static",
                 "accepted_risk_decision_ref": "none",
             },
@@ -956,11 +952,11 @@ class RefineCommandTests(unittest.TestCase):
             str(started["run_id"]), 1, lease["token"], "review", "reviewer", "seed evidence", now=1_001,
         )
         seed = {
-            "schema_version": "tui-ledger/v1", "finding_id": "F-001", "run_id": str(started["run_id"]),
+            "schema_version": "ledger-finding/v2", "finding_id": "F-001", "run_id": str(started["run_id"]),
             "fingerprint": "a" * 64, "origin_severity": "P1", "effective_gate": "blocking",
             "status": "open", "invariant_id": "I-REVIEW", "evidence_refs": [artifact["artifact_id"]],
             "repeat_count": 1, "last_probe": "review-probe-001",
-            "subject_kind": "nl_artifact", "evidence_plane": "static", "category": "format_and_encoding",
+            "evidence_plane": "static", "category": "format_and_encoding",
                 "evidence_confidence": "E2-direct", "impact_scope": "single-artifact", "claim_status": "direct-static",
             "accepted_risk_decision_ref": "none",
         }
@@ -986,11 +982,11 @@ class RefineCommandTests(unittest.TestCase):
         store.record_finding(
             str(started["run_id"]), 2, lease["token"],
             {
-                "schema_version": "tui-ledger/v1", "finding_id": "F-001", "run_id": str(started["run_id"]),
+                "schema_version": "ledger-finding/v2", "finding_id": "F-001", "run_id": str(started["run_id"]),
                 "fingerprint": "a" * 64, "origin_severity": "P1", "effective_gate": "blocking",
                 "status": "open", "invariant_id": "I-REVIEW", "evidence_refs": [artifact["artifact_id"]],
                 "repeat_count": 0, "last_probe": "review-probe-001",
-                "subject_kind": "nl_artifact", "evidence_plane": "static", "category": "format_and_encoding",
+                "evidence_plane": "static", "category": "format_and_encoding",
                 "evidence_confidence": "E2-direct", "impact_scope": "single-artifact", "claim_status": "direct-static",
                 "accepted_risk_decision_ref": "none",
             },
@@ -1014,11 +1010,11 @@ class RefineCommandTests(unittest.TestCase):
         store.record_finding(
             str(started["run_id"]), 2, lease["token"],
             {
-                "schema_version": "tui-ledger/v1", "finding_id": "F-001", "run_id": str(started["run_id"]),
+                "schema_version": "ledger-finding/v2", "finding_id": "F-001", "run_id": str(started["run_id"]),
                 "fingerprint": "a" * 64, "origin_severity": "P1", "effective_gate": "blocking",
                 "status": "open", "invariant_id": "I-REVIEW", "evidence_refs": [artifact["artifact_id"]],
                 "repeat_count": 0, "last_probe": "review-probe-001",
-                "subject_kind": "nl_artifact", "evidence_plane": "static", "category": "format_and_encoding",
+                "evidence_plane": "static", "category": "format_and_encoding",
                 "evidence_confidence": "E2-direct", "impact_scope": "single-artifact", "claim_status": "direct-static",
                 "accepted_risk_decision_ref": "none",
             },

@@ -16,7 +16,7 @@
   },
   "findings": [
     {
-      "schema_version": "5.0",
+      "schema_version": "ledger-finding/v2",
       "finding_id": "F-002",
       "run_id": "run_1111111111111111",
       "fingerprint": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -27,7 +27,6 @@
       "evidence_refs": ["r00000003-review"],
       "repeat_count": 0,
       "last_probe": "isolated-e2e-required",
-      "subject_kind": "nl_artifact",
       "evidence_plane": "static",
       "category": "semantic_workflow",
       "evidence_confidence": "E2-direct",

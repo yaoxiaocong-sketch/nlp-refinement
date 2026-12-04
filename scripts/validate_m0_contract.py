@@ -34,24 +34,6 @@ SUPPORTED_KEYWORDS = {
     "maximum",
     "minItems",
 }
-STATIC_ONLY_CATEGORIES = {
-    "format_and_encoding",
-    "schema_contract",
-    "layout_and_discovery",
-    "reference_integrity",
-}
-ARTIFACT_CATEGORIES = STATIC_ONLY_CATEGORIES | {
-    "semantic_workflow",
-    "safety_and_governance",
-    "verification_design",
-}
-HOST_BOUNDARY_CATEGORIES = {
-    "load_and_discovery",
-    "instruction_adherence",
-    "state_behavior",
-    "outcome_verification",
-    "safety_behavior",
-}
 EVIDENCE_CONFIDENCE = {"E1-inferred", "E2-direct", "E3-corroborated"}
 IMPACT_SCOPES = {"single-artifact", "cross-artifact", "core-workflow", "durable-state", "security-boundary"}
 CLAIM_STATUSES = {"inferred", "direct-static", "observed-runtime", "corroborated"}
@@ -117,24 +99,11 @@ def validate_instance(value: Any, schema: dict[str, Any], path: str = "$") -> li
 
 
 def validate_finding_classification(finding: dict[str, Any], path: str) -> list[str]:
-    subject_kind = finding.get("subject_kind")
-    evidence_plane = finding.get("evidence_plane")
-    category = finding.get("category")
-    if subject_kind == "nl_artifact":
-        if category not in ARTIFACT_CATEGORIES:
-            return [f"{path}: category is invalid for nl_artifact"]
-        if category in STATIC_ONLY_CATEGORIES and evidence_plane != "static":
-            return [f"{path}: static category requires static evidence"]
-        if category not in STATIC_ONLY_CATEGORIES and evidence_plane not in {"static", "hybrid"}:
-            return [f"{path}: semantic NL artifact category requires static or hybrid evidence"]
-        return []
-    if subject_kind == "nl_host_boundary":
-        if category not in HOST_BOUNDARY_CATEGORIES:
-            return [f"{path}: category is invalid for nl_host_boundary"]
-        if evidence_plane not in {"runtime", "hybrid"}:
-            return [f"{path}: nl_host_boundary category requires runtime or hybrid evidence"]
-        return []
-    return [f"{path}: subject_kind is invalid"]
+    try:
+        state_store.validate_finding_classification(finding.get("evidence_plane"), finding.get("category"))
+    except state_store.FindingRuleError as error:
+        return [f"{path}: {error}"]
+    return []
 
 
 def validate_finding_assessment(finding: dict[str, Any], path: str) -> list[str]:
@@ -187,7 +156,8 @@ def validate_review_result(result: dict[str, Any]) -> list[str]:
 def validate_schema_documents() -> tuple[dict[str, dict[str, Any]], list[str]]:
     schemas: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
-    for path in sorted(SCHEMA_DIR.glob("*.schema.json")):
+    for path in [*sorted(SCHEMA_DIR.glob("*.schema.json")),
+                 *(SCHEMA_DIR.parent / "v6" / f"{name}.schema.json" for name in ("finding", "review-result"))]:
         schema = load_json(path)
         schemas[path.stem.removesuffix(".schema")] = schema
         if schema.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
@@ -338,7 +308,7 @@ def validate_state_schema_parity() -> list[str]:
         ("finding", "origin_severity", state_store.FINDING_SEVERITIES),
         ("finding", "effective_gate", state_store.FINDING_GATES),
         ("finding", "status", state_store.FINDING_STATUSES),
-        ("finding", "subject_kind", state_store.FINDING_SUBJECT_KINDS),
+        ("finding", "category", state_store.CATEGORY_EVIDENCE_PLANES),
         ("finding", "evidence_plane", state_store.FINDING_EVIDENCE_PLANES),
         ("finding", "evidence_confidence", state_store.FINDING_EVIDENCE_CONFIDENCE),
         ("finding", "impact_scope", state_store.FINDING_IMPACT_SCOPES),
@@ -348,7 +318,8 @@ def validate_state_schema_parity() -> list[str]:
     )
     errors: list[str] = []
     for schema_name, property_name, runtime_values in checks:
-        schema = load_json(SCHEMA_DIR / f"{schema_name}.schema.json")
+        directory = SCHEMA_DIR.parent / "v6" if schema_name == "finding" else SCHEMA_DIR
+        schema = load_json(directory / f"{schema_name}.schema.json")
         values = schema.get("properties", {}).get(property_name, {}).get("enum")
         if not isinstance(values, list) or set(values) != set(runtime_values):
             errors.append(f"{schema_name}.{property_name} enum differs from StateStore")
@@ -361,7 +332,7 @@ def validate_repository() -> list[str]:
         return errors
     for path in sorted(FIXTURE_DIR.glob("*-run.json")):
         errors.extend(validate_run_bundle(load_json(path), schemas, path.name))
-    review_result = load_json(FIXTURE_DIR / "review-result.json")
+    review_result = load_json(FIXTURE_DIR.parent / "v6" / "review-result.json")
     errors.extend(validate_instance(review_result, schemas["review-result"], "review-result.json"))
     if isinstance(review_result, dict):
         errors.extend(validate_review_result(review_result))

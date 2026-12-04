@@ -69,3 +69,24 @@
 | C8 | 已从正常运行线路和 wheel 移除 app-server transport、probe、逐文件旧调度、手工 TUI 交接和外部结果注入命令。仍在使用的 finding 分类、精确编辑、评分校验及账本生命周期保持覆盖。现存旧 ledger 需要显式选择新目录。 |
 
 运行 `python3 -m unittest discover -s tests -v` 通过 136 项，`python3 scripts/validate_m0_contract.py` 返回 `valid: true`。验证使用合成项目及独立状态目录，验收完成后移除了个人 Codex 中的临时 Plugin 和市场。模型正、负对照的样本量不足以估计误报率；超大批次的实际上下文容量仍需单独测量。
+
+## rc6 之后的集成工作树复验（源码）
+
+| 项目 | 验收结果 |
+| --- | --- |
+| B1 整批输入超限 | 合成 CLI 按实际输入字节数拒绝超过 100,000 字节的请求。三个文件合发为 148,058 字节，控制器记录上下文超限并退出。对原批次执行 resume 后，三组各 51,606 字节分别通过，三个成员各接受一次，批次完成。这个阈值只属于测试替身。三个角色分别超限、分组途中中断再恢复、单个文件超限及变更快照由 tests/test_batch_workflow.py 覆盖；结构化 Codex 错误与普通退出的区分由 tests/test_codex_exec.py 覆盖。真实服务的容量未实测。 |
+| B4 文件末尾换行 | tests/test_tui_workflow.py 在临时副本上验证六组 diff 正反向应用后字节一致；tests/test_batch_workflow.py 验证末行无换行的修改经过独立 assessor 后批次完成，目标字节保持原样。 |
+
+该源码快照运行 155 项 unittest 全部通过，协议校验返回 `valid: true`。此记录不代表已安装或发布新的 wheel。
+
+## 0.17.0rc7 本地安装验收
+
+安装测试从同一临时 Plugin 配置读取固定的 manifest 和 wheel，通过本地下载替身提供这两份文件，实际使用 pip 安装到临时 Python 用户目录。确认计划后换用另一用户目录，setup 返回 `INSTALL_PLAN_CHANGED`。使用原目录和原摘要重试，返回 `INSTALLED`；重新运行 setup 返回 `ALREADY_INSTALLED`。设置额外的 `PIP_TARGET` 后，安装仍写入确认的目录。两个实际入口均报告 rc7，安装的 19 个包文件与 wheel 和构建源码逐字节一致。wheel SHA-256 为 `1514aec145bb6721553aae670710cb80394257a44ad0fa953b35c120a648c318`。本轮 158 项测试通过，协议校验通过。
+
+### C7 真实 TUI（Codex 0.173.0）
+
+同一临时安装的 rc7 正式 Skill 在两个只读 TUI 窗口分别执行。首轮从一次性项目建批，批次 `batch_76074bed3f2c22098ec72ffd` 的 reviewer、proposer 和 assessor 各记录一个独立线程，状态为 COMPLETE，原始文件字节相同。该窗口没有返回人工点击放行的证据。
+
+第二个项目仅为其指定的控制器 start 命令配置宿主 prompt 规则。TUI 显示该命令并等待授权，用户选择 No 后显示 `You canceled the request`，当前对话中断。随后对同一项目、同一状态目录独立运行 status，返回空批次，查询前后 state.db 均不存在，目标字节相同。拒绝路径的实际用户反馈来自宿主；中断后无法保证 Skill 在同一轮补充摘要。临时 Plugin 和市场已移除。
+
+本地候选构建使用 Python 3.11、固定 `SOURCE_DATE_EPOCH=1700000000` 和 `python3 -m pip wheel --no-index --no-deps --no-build-isolation`。以 wheel SHA-256 和安装件实际 runtime-identity 对照源码及发布清单。

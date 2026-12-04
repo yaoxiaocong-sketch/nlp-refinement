@@ -12,28 +12,28 @@ import json
 import os
 import stat
 from copy import deepcopy
+from io import StringIO
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from nlp_refinement.patch_proposal_adapter import PatchProposalInputError, validate_unified_diff
+from nlp_refinement.patch_proposal_adapter import (
+    RECOMMEND_MIN_SCORES, RECOMMEND_MIN_TOTAL, SCORE_LIMITS, PatchProposalInputError, scorecard_total, validate_unified_diff,
+)
 from nlp_refinement.refine import project_identity, project_key
 from nlp_refinement.review_adapter import (
-    FINGERPRINT,
+    JUDGMENT_FINDING_FIELDS,
+    REVIEW_JUDGMENT_SCHEMA,
     GATES,
     REQUIRED_RESULT,
-    REQUIRED_REVIEW_FINDING,
     SEVERITIES,
 )
 from nlp_refinement.state_store import (
-    ARTIFACT_CATEGORIES,
+    CATEGORY_EVIDENCE_PLANES,
     FINAL_STATES,
     FINDING_CLAIM_STATUSES,
     FINDING_EVIDENCE_CONFIDENCE,
     FINDING_EVIDENCE_PLANES,
     FINDING_IMPACT_SCOPES,
-    FINDING_SUBJECT_KINDS,
-    HOST_BOUNDARY_CATEGORIES,
-    STATIC_ONLY_CATEGORIES,
     StateStore,
 )
 
@@ -72,40 +72,25 @@ _ASSESSMENT_ITEM_FIELDS = {
     "finding_id", "assessor_id", "evidence_refs", "scores", "total_score", "recommendation",
     "runtime_effectiveness",
 }
-_SCORE_LIMITS = {
-    "coverage": 20, "causal": 20, "scope": 15, "verification": 15,
-    "regression": 10, "evidence": 10, "alternatives": 5, "clarity": 5,
-}
+PROPOSAL_INTENT = "proposal-intent/v1"
+ASSESSMENT_JUDGMENT = "assessment-judgment/v1"
+_INTENT_FIELDS = {"schema_version", "summary", "no_target_write_attestation", "proposals"}
+_INTENT_ITEM_FIELDS = (_DRAFT_PROPOSAL_FIELDS - {
+    "target_reference", "causal_evidence_refs", "authorization_basis", "target_invariants",
+}) | {"additional_target_invariants"}
+_JUDGMENT_FIELDS = {"schema_version", "assessments"}
+_JUDGMENT_ITEM_FIELDS = {"finding_id", "scores", "recommendation", "reason"}
 _REVIEW_FIELDS = REQUIRED_RESULT
-_REVIEW_FINDING_FIELDS = REQUIRED_REVIEW_FINDING
-_REVIEW_TOP_LEVEL_LITERAL_FIELDS = {"schema_version": "5.0", "phase_name": "review"}
+_REVIEW_TOP_LEVEL_LITERAL_FIELDS = {"schema_version": REVIEW_JUDGMENT_SCHEMA, "phase_name": "review"}
 _REVIEW_FINDING_ENUM_FIELDS = {
     "origin_severity": sorted(SEVERITIES),
     "effective_gate": sorted(GATES),
-    "subject_kind": sorted(FINDING_SUBJECT_KINDS),
     "evidence_plane": sorted(FINDING_EVIDENCE_PLANES),
-    "category": sorted(ARTIFACT_CATEGORIES | HOST_BOUNDARY_CATEGORIES),
+    "category": sorted(CATEGORY_EVIDENCE_PLANES),
     "evidence_confidence": sorted(FINDING_EVIDENCE_CONFIDENCE),
     "impact_scope": sorted(FINDING_IMPACT_SCOPES),
     "claim_status": sorted(FINDING_CLAIM_STATUSES),
 }
-_REVIEW_CLASSIFICATION_BY_SUBJECT_KIND = {
-    "nl_artifact": {
-        "allowed_categories": sorted(ARTIFACT_CATEGORIES),
-        "category_to_allowed_evidence_planes": {
-            category: ["static"]
-            for category in sorted(STATIC_ONLY_CATEGORIES)
-        } | {
-            category: ["static", "hybrid"]
-            for category in sorted(ARTIFACT_CATEGORIES - STATIC_ONLY_CATEGORIES)
-        },
-    },
-    "nl_host_boundary": {
-        "allowed_categories": sorted(HOST_BOUNDARY_CATEGORIES),
-        "allowed_evidence_planes": ["runtime", "hybrid"],
-    },
-}
-_CHILD_CONTRACT_VERSION = "tui-child-contract/v6"
 _DRAFT_STRING_FIELDS = frozenset(
     _DRAFT_PROPOSAL_FIELDS - {
         "finding_id", "replacement_text", "causal_evidence_refs", "target_invariants", "authorization_basis",
@@ -113,19 +98,8 @@ _DRAFT_STRING_FIELDS = frozenset(
 )
 _DRAFT_NONEMPTY_STRING_ARRAY_FIELDS = frozenset({"causal_evidence_refs", "target_invariants"})
 _DRAFT_LITERAL_FIELDS = {"authorization_basis": "review-only-human-application"}
-_DRAFT_TOP_LEVEL_LITERAL_FIELDS = {
-    "schema_version": "proposal-draft/v2",
-    "phase_name": "proposal-draft",
-    "no_target_write_attestation": True,
-}
-_ASSESSMENT_TOP_LEVEL_LITERAL_FIELDS = {
-    "schema_version": "proposal-assessment/v1",
-    "phase_name": "proposal-assessment",
-}
-_ASSESSMENT_ITEM_LITERAL_FIELDS = {"runtime_effectiveness": "unverified"}
 _ASSESSMENT_RECOMMENDATIONS = ["recommend", "needs-user-decision", "not-recommended"]
 _EDIT_INTENT_REQUIREMENTS = {
-    "target_reference_must_equal_artifact": True,
     "exact_old_text_must_match_once": True,
     "replacement_text_may_be_empty": True,
     "root_generates_unified_diff": True,
@@ -148,29 +122,24 @@ def build_child_contract(role: str) -> dict[str, Any]:
     if role == "reviewer":
         body: dict[str, Any] = {
             "role": role,
-            "output_schema": "review-result/v5",
+            "output_schema": REVIEW_JUDGMENT_SCHEMA,
             "top_level_fields": sorted(_REVIEW_FIELDS),
             "top_level_literal_fields": dict(_REVIEW_TOP_LEVEL_LITERAL_FIELDS),
-            "collection_item_fields": {"findings": sorted(_REVIEW_FINDING_FIELDS)},
+            "collection_item_fields": {"findings": sorted(JUDGMENT_FINDING_FIELDS)},
             "field_constraints": {
                 "findings": {
-                    "nonempty_string_fields": sorted(_REVIEW_FINDING_FIELDS),
-                    "pattern_fields": {"fingerprint": FINGERPRINT.pattern},
+                    "nonempty_string_fields": sorted(JUDGMENT_FINDING_FIELDS),
                     "enum_fields": deepcopy(_REVIEW_FINDING_ENUM_FIELDS),
-                    "classification_by_subject_kind": deepcopy(
-                        _REVIEW_CLASSIFICATION_BY_SUBJECT_KIND
-                    ),
+                    "allowed_evidence_by_category": {k: list(v) for k, v in CATEGORY_EVIDENCE_PLANES.items()},
                 },
             },
             "semantic_requirements": [
-                "Use classification_by_subject_kind as the authoritative conditional "
-                "mapping. Do not select a category or evidence_plane from a different "
-                "subject_kind.",
+                "Choose a category and an evidence_plane allowed for that category.",
                 "E1-inferred requires claim_status inferred. E2-direct requires direct-static "
                 "with static or hybrid evidence, or observed-runtime with runtime or hybrid evidence. "
                 "E3-corroborated requires claim_status corroborated and hybrid evidence.",
                 "P0 requires effective_gate blocking and direct or corroborated evidence.",
-                "Every finding fingerprint must be unique within findings.",
+                "The root assigns each finding fingerprint. Omit it from your response.",
             ],
             "prohibitions": _CHILD_PROHIBITIONS + [
                 "do not claim runtime behavior from static artifact text",
@@ -180,63 +149,40 @@ def build_child_contract(role: str) -> dict[str, Any]:
     elif role == "proposer":
         body = {
             "role": role,
-            "output_schema": "proposal-draft/v2",
-            "top_level_fields": sorted(_DRAFT_FIELDS),
-            "top_level_literal_fields": dict(_DRAFT_TOP_LEVEL_LITERAL_FIELDS),
-            "collection_item_fields": {"proposals": sorted(_DRAFT_PROPOSAL_FIELDS)},
-            "field_constraints": {
-                "proposals": {
-                    "string_fields": sorted(_DRAFT_STRING_FIELDS),
-                    "nonempty_string_array_fields": sorted(_DRAFT_NONEMPTY_STRING_ARRAY_FIELDS),
-                    "literal_fields": dict(_DRAFT_LITERAL_FIELDS),
-                },
-            },
+            "output_schema": PROPOSAL_INTENT,
+            "top_level_fields": sorted(_INTENT_FIELDS),
+            "top_level_literal_fields": {"schema_version": PROPOSAL_INTENT, "no_target_write_attestation": True},
+            "collection_item_fields": {"proposals": sorted(_INTENT_ITEM_FIELDS)},
             "edit_intent_requirements": dict(_EDIT_INTENT_REQUIREMENTS),
             "semantic_requirements": [
-                "For every proposal, target_invariants must include the exact value in "
-                "ProposalHandoff.required_target_invariant_by_finding[finding_id].",
-                "exact_old_text is a literal substring copied from artifact_model_view and must "
-                "identify exactly one replacement location.",
+                "Return one proposal per validated finding_id. Copy exact_old_text verbatim from the artifact.",
+                "additional_target_invariants is an array of any other requirements to preserve; use [] if none.",
+                "summary and all proposal fields other than additional_target_invariants are strings.",
+                "replacement_text may be empty. All other strings must be nonempty.",
             ],
-            "prohibitions": _CHILD_PROHIBITIONS + [
-                "do not create findings or assess the draft",
-                "authorization_basis must be review-only-human-application",
-                "do not emit or calculate a unified diff; the root generates it after validation",
-            ],
+            "prohibitions": _CHILD_PROHIBITIONS + ["do not create findings or assess the draft"],
         }
     elif role == "proposal-assessor":
         body = {
             "role": role,
-            "output_schema": "proposal-assessment/v1",
-            "top_level_fields": sorted(_ASSESSMENT_FIELDS),
-            "top_level_literal_fields": dict(_ASSESSMENT_TOP_LEVEL_LITERAL_FIELDS),
-            "collection_item_fields": {"assessments": sorted(_ASSESSMENT_ITEM_FIELDS)},
-            "field_constraints": {
-                "assessments": {
-                    "nonempty_string_fields": ["finding_id", "assessor_id"],
-                    "nonempty_string_array_fields": ["evidence_refs"],
-                    "literal_fields": dict(_ASSESSMENT_ITEM_LITERAL_FIELDS),
-                    "enum_fields": {"recommendation": list(_ASSESSMENT_RECOMMENDATIONS)},
-                    "same_as_top_level_fields": {"assessor_id": "assessor_id"},
-                },
-            },
-            "score_limits": dict(_SCORE_LIMITS),
+            "output_schema": ASSESSMENT_JUDGMENT,
+            "top_level_fields": sorted(_JUDGMENT_FIELDS),
+            "top_level_literal_fields": {"schema_version": ASSESSMENT_JUDGMENT},
+            "collection_item_fields": {"assessments": sorted(_JUDGMENT_ITEM_FIELDS)},
+            "recommendations": list(_ASSESSMENT_RECOMMENDATIONS),
+            "recommend_minimums": {"total": RECOMMEND_MIN_TOTAL, **RECOMMEND_MIN_SCORES},
+            "score_limits": dict(SCORE_LIMITS),
             "semantic_requirements": [
-                "Emit exactly one assessment item for every proposal_draft.proposals finding_id.",
-                "For every item, evidence_refs must be exactly [review_artifact_id] from the handoff.",
-                "For every item, total_score must equal the integer sum of every scores value.",
-                "Top-level draft_sha256, base_snapshot_hash, and review_artifact_id must equal the handoff values.",
-                "Top-level assessor_id must differ from proposal_draft.proposer_id.",
+                "Return one assessment per draft finding_id, with all eight integer scores and a specific reason in Chinese.",
+                "Choose the recommendation independently. A high score never requires a recommendation.",
+                "Use recommend only when all recommend_minimums are satisfied.",
             ],
-            "prohibitions": _CHILD_PROHIBITIONS + [
-                "do not revise the supplied draft or create findings",
-                "runtime_effectiveness must be unverified",
-            ],
+            "prohibitions": _CHILD_PROHIBITIONS + ["do not revise the draft or assert runtime effectiveness"],
         }
     else:
         raise WorkflowStateError("unsupported child role")
     canonical = {
-        "contract_version": _CHILD_CONTRACT_VERSION,
+        "contract_version": "tui-child-contract/v9" if role == "reviewer" else "tui-child-contract/v8",
         "output_mode": "exactly-one-json-object",
         **body,
     }
@@ -263,7 +209,7 @@ def build_reviewer_handoff(store: StateStore, project_root: Path, run_id: str) -
         "snapshot_hash": snapshot,
         "artifact_relative_path": item["relative_path"],
         "artifact_model_view": artifact_model_view,
-        "review_schema": "review-result/v5",
+        "review_schema": REVIEW_JUDGMENT_SCHEMA,
     }
 
 
@@ -546,12 +492,19 @@ def _validate_binding(value: dict[str, Any], handoff: dict[str, Any], *, prefix:
 def _generate_unified_diff(*, artifact: str, relative_path: str, old_text: str, replacement_text: str) -> str:
     """Render one already-authorized text replacement without writing a target."""
     rendered = artifact.replace(old_text, replacement_text, 1)
-    generated = "".join(difflib.unified_diff(
-        artifact.splitlines(keepends=True),
-        rendered.splitlines(keepends=True),
+    records = difflib.unified_diff(
+        StringIO(artifact, newline="\n").readlines(),
+        StringIO(rendered, newline="\n").readlines(),
         fromfile=f"a/{relative_path}",
         tofile=f"b/{relative_path}",
-    ))
+    )
+    parts = []
+    for record in records:
+        parts.append(record)
+        if not record.endswith("\n"):
+            # Terminate the patch record and preserve its missing source LF.
+            parts.append("\n\\ No newline at end of file\n")
+    generated = "".join(parts)
     try:
         validate_unified_diff(generated)
     except PatchProposalInputError as error:
@@ -571,6 +524,70 @@ def _literal_match_offsets(artifact: str, old_text: str) -> list[int]:
             return offsets
         offsets.append(offset)
         start = offset + 1
+
+
+def _wire_fields(value, fields, path):
+    if not isinstance(value, dict) or value.keys() != fields:
+        error = WorkflowValidationError("field-set-mismatch", "unexpected or missing judgment fields")
+        error.detail = {"field": path}
+        if isinstance(value, dict):
+            error.detail.update(missing_fields=sorted(fields - value.keys()),
+                                unexpected_count=len(value.keys() - fields))
+        raise error
+
+
+def _wire_items(result, schema, fields, collection):
+    _wire_fields(result, fields, "result")
+    if result["schema_version"] != schema:
+        raise WorkflowValidationError("unsupported-schema-or-phase", "unexpected model output schema")
+    items = result[collection]
+    if not isinstance(items, list) or not items:
+        raise WorkflowValidationError("invalid-judgment-collection", "expected a nonempty array")
+    return items
+
+
+def bind_proposal_intent(result, handoff, proposer_thread):
+    proposals = []
+    for index, item in enumerate(_wire_items(result, PROPOSAL_INTENT, _INTENT_FIELDS, "proposals")):
+        _wire_fields(item, _INTENT_ITEM_FIELDS, f"result.proposals[{index}]")
+        key = item["finding_id"]
+        mapping = handoff["required_target_invariant_by_finding"]
+        if not isinstance(key, str) or key not in mapping:
+            raise WorkflowValidationError("finding-reference-invalid", "unknown finding in this member")
+        extras = item["additional_target_invariants"]
+        if not isinstance(extras, list) or any(not isinstance(v, str) or not v.strip() for v in extras):
+            raise WorkflowValidationError("field-value-constraint", "invalid additional target invariants")
+        proposal = {k: v for k, v in item.items() if k != "additional_target_invariants"}
+        proposals.append(dict(proposal, target_reference=handoff["artifact_relative_path"],
+                              causal_evidence_refs=[handoff["review_artifact_id"]],
+                              authorization_basis=_DRAFT_LITERAL_FIELDS["authorization_basis"],
+                              target_invariants=list(dict.fromkeys([mapping[key], *extras]))))
+    draft = dict(schema_version="proposal-draft/v2", phase_name="proposal-draft", proposer_id=proposer_thread,
+                 summary=result["summary"], no_target_write_attestation=result["no_target_write_attestation"],
+                 base_snapshot_hash=handoff["snapshot_hash"], review_artifact_id=handoff["review_artifact_id"],
+                 proposals=proposals)
+    return materialize_proposal_draft(draft, handoff)
+
+
+def bind_assessment_judgment(result, handoff, assessor_thread):
+    assessments = []
+    reasons = {}
+    for index, item in enumerate(_wire_items(result, ASSESSMENT_JUDGMENT, _JUDGMENT_FIELDS, "assessments")):
+        _wire_fields(item, _JUDGMENT_ITEM_FIELDS, f"result.assessments[{index}]")
+        key = item["finding_id"]
+        if not isinstance(key, str) or key in reasons:
+            raise WorkflowValidationError("assessment-finding-reference-invalid", "invalid or duplicate finding ID")
+        if not isinstance(item["reason"], str) or not item["reason"].strip():
+            raise WorkflowValidationError("assessment-reasons-incomplete", "expected independent assessment reason")
+        reasons[key] = item["reason"]
+        assessments.append(dict(finding_id=key, assessor_id=assessor_thread, scores=item["scores"],
+                                total_score=scorecard_total(item["scores"]), recommendation=item["recommendation"],
+                                evidence_refs=[handoff["review_artifact_id"]], runtime_effectiveness="unverified"))
+    assessment = dict(schema_version="proposal-assessment/v1", phase_name="proposal-assessment",
+                      assessor_id=assessor_thread, draft_sha256=handoff["draft_sha256"],
+                      base_snapshot_hash=handoff["snapshot_hash"], review_artifact_id=handoff["review_artifact_id"],
+                      assessments=assessments)
+    return assessment, reasons
 
 
 def materialize_proposal_draft(draft: dict[str, Any], handoff: dict[str, Any]) -> dict[str, Any]:
@@ -697,13 +714,7 @@ def _validate_assessment_item(item: dict[str, Any], handoff: dict[str, Any], pro
         raise WorkflowStateError("proposal assessment assessor must be distinct from proposer")
     if item["evidence_refs"] != [handoff["review_artifact_id"]]:
         raise WorkflowStateError("proposal assessment evidence must bind exactly the accepted review artifact")
-    scores = item["scores"]
-    if not isinstance(scores, dict) or set(scores) != set(_SCORE_LIMITS):
-        raise WorkflowStateError("proposal assessment scorecard is incomplete")
-    for name, maximum in _SCORE_LIMITS.items():
-        if not isinstance(scores[name], int) or isinstance(scores[name], bool) or not 0 <= scores[name] <= maximum:
-            raise WorkflowStateError("proposal assessment score is invalid")
-    if item["total_score"] != sum(scores.values()):
+    if item["total_score"] != scorecard_total(item["scores"]):
         raise WorkflowStateError("proposal assessment total score is invalid")
     if item["recommendation"] not in {"recommend", "needs-user-decision", "not-recommended"}:
         raise WorkflowStateError("proposal assessment recommendation is invalid")

@@ -16,7 +16,7 @@
   },
   "findings": [
     {
-      "schema_version": "5.0",
+      "schema_version": "ledger-finding/v2",
       "finding_id": "F-001",
       "run_id": "run_0123456789abcdef",
       "fingerprint": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
@@ -27,7 +27,6 @@
       "evidence_refs": ["r00000001-review", "r00000002-verification"],
       "repeat_count": 0,
       "last_probe": "targeted-regression",
-      "subject_kind": "nl_artifact",
       "evidence_plane": "static",
       "category": "semantic_workflow",
       "evidence_confidence": "E2-direct",

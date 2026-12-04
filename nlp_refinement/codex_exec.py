@@ -12,6 +12,10 @@ import tempfile
 class TurnError(ValueError):
     """A content-free diagnostic suitable for retaining in a receipt."""
 
+    def __init__(self, code, **detail):
+        super().__init__(code)
+        self.detail = detail
+
 
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -55,6 +59,17 @@ Independent assessment must explain whether this draft resolves the finding and 
 it removes any valid requirement. Do not apply or test a change."""
 
 
+def _context_limit(event):
+    if not isinstance(event, dict) or event.get("type") != "turn.failed":
+        return False
+    error = event.get("error")
+    if not isinstance(error, dict):
+        return False
+    return (error.get("code") == "context_length_exceeded"
+            or error.get("message") == "Codex ran out of room in the model's context window. "
+                                       "Start a new thread or clear earlier history before retrying.")
+
+
 def execute(prompt):
     exe = shutil.which("codex")
     if not exe:
@@ -79,10 +94,21 @@ def execute(prompt):
         except (OSError, subprocess.TimeoutExpired) as error:
             raise TurnError("codex-launch-or-timeout") from error
         if proc.returncode:
+            # Only a transport failure event can authorize regrouping; stderr and
+            # model-authored messages may contain arbitrary artifact text.
+            for line in proc.stdout.splitlines():
+                try:
+                    event = decode(line)
+                except (ValueError, RecursionError):
+                    continue
+                if _context_limit(event):
+                    raise TurnError("model-context-limit")
             raise TurnError("codex-exit-" + str(proc.returncode))
         threads, finals, completed = [], [], 0
         for line in proc.stdout.splitlines():
             event = decode(line)
+            if _context_limit(event):
+                raise TurnError("model-context-limit")
             kind = event["type"]
             if kind == "thread.started":
                 threads.append(event["thread_id"])

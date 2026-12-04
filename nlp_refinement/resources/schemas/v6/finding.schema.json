@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "NLP-refinement Finding v5",
+  "title": "NLP-refinement Finding v6",
   "type": "object",
-  "required": ["schema_version", "finding_id", "run_id", "fingerprint", "origin_severity", "effective_gate", "status", "invariant_id", "evidence_refs", "repeat_count", "last_probe", "accepted_risk_decision_ref", "subject_kind", "evidence_plane", "category", "evidence_confidence", "impact_scope", "claim_status"],
+  "required": ["schema_version", "finding_id", "run_id", "fingerprint", "origin_severity", "effective_gate", "status", "invariant_id", "evidence_refs", "repeat_count", "last_probe", "accepted_risk_decision_ref", "evidence_plane", "category", "evidence_confidence", "impact_scope", "claim_status"],
   "properties": {
-    "schema_version": {"const": "5.0"},
+    "schema_version": {"const": "ledger-finding/v2"},
     "finding_id": {"type": "string", "pattern": "^F-[0-9]{3,8}$"},
     "run_id": {"type": "string", "pattern": "^run_[a-z0-9]{12,64}$"},
     "fingerprint": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
@@ -16,7 +16,6 @@
     "repeat_count": {"type": "integer", "minimum": 0},
     "last_probe": {"type": "string", "minLength": 1},
     "accepted_risk_decision_ref": {"type": "string", "minLength": 1},
-    "subject_kind": {"type": "string", "enum": ["nl_artifact", "nl_host_boundary"]},
     "evidence_plane": {"type": "string", "enum": ["static", "runtime", "hybrid"]},
     "category": {"type": "string", "enum": ["format_and_encoding", "schema_contract", "layout_and_discovery", "reference_integrity", "semantic_workflow", "safety_and_governance", "verification_design", "load_and_discovery", "instruction_adherence", "state_behavior", "outcome_verification", "safety_behavior"]},
     "evidence_confidence": {"type": "string", "enum": ["E1-inferred", "E2-direct", "E3-corroborated"]},

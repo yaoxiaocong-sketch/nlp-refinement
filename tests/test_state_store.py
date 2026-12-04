@@ -51,6 +51,37 @@ class StateStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(StateStoreError, "STATE_RESET_REQUIRED"):
             StateStore(self.store.database_path).initialize()
 
+    def test_previous_batch_format_requires_new_state_for_read_and_write(self):
+        import sqlite3
+        with sqlite3.connect(self.store.database_path) as db:
+            db.execute("PRAGMA user_version = 0")
+        for operation in (self.store.verify_batch_schema, self.store.initialize, lambda: self.store.get_run(RUN_ID)):
+            with self.assertRaisesRegex(StateStoreError, "STATE_RESET_REQUIRED"):
+                operation()
+        with sqlite3.connect(self.store.database_path) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT run_id FROM runs").fetchone()[0], RUN_ID)
+
+    def test_category_is_sufficient_to_validate_every_evidence_plane(self):
+        from nlp_refinement.state_store import CATEGORY_EVIDENCE_PLANES, FindingRuleError, validate_finding_classification
+        groups = {
+            ("static",): "format_and_encoding schema_contract layout_and_discovery reference_integrity",
+            ("static", "hybrid"): "semantic_workflow safety_and_governance verification_design",
+            ("runtime", "hybrid"): "load_and_discovery instruction_adherence state_behavior outcome_verification safety_behavior",
+        }
+        expected = {c: planes for planes, names in groups.items() for c in names.split()}
+        self.assertEqual(CATEGORY_EVIDENCE_PLANES, expected)
+        for category, allowed in expected.items():
+            for plane in ("static", "runtime", "hybrid"):
+                with self.subTest(category=category, plane=plane):
+                    if plane in allowed:
+                        validate_finding_classification(plane, category)
+                    else:
+                        with self.assertRaises(FindingRuleError):
+                            validate_finding_classification(plane, category)
+        with self.assertRaises(FindingRuleError):
+            validate_finding_classification("static", "unknown")
+
     def test_lease_excludes_a_competing_owner(self) -> None:
         first = self.store.acquire_lease(RUN_ID, "owner-one", now=1_000, ttl_seconds=60)
         with self.assertRaises(LeaseConflict):

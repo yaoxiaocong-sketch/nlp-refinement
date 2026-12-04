@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
@@ -9,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from nlp_refinement.state_store import (
+    FINDING_SCHEMA_VERSION,
+    FindingRuleError,
     StateStore,
     validate_finding_assessment,
     validate_finding_classification,
@@ -21,13 +24,36 @@ GATES = {"blocking", "needs-user-decision", "recordable-risk"}
 REQUIRED_RESULT = {"schema_version", "phase_name", "reviewer_id", "summary", "findings"}
 REQUIRED_REVIEW_FINDING = {
     "fingerprint", "origin_severity", "effective_gate", "invariant_id", "last_probe",
-    "statement", "evidence", "recommendation", "subject_kind", "evidence_plane", "category",
+    "statement", "evidence", "recommendation", "evidence_plane", "category",
     "evidence_confidence", "impact_scope", "claim_status",
 }
 
 
+REVIEW_JUDGMENT_SCHEMA = "review-judgment/v2"
+JUDGMENT_FINDING_FIELDS = REQUIRED_REVIEW_FINDING - {"fingerprint"}
+FINGERPRINT_SCHEME = "snapshot-finding/v2"
+
+
 class ReviewInputError(ValueError):
     """Raised when external review data is not valid for the M3 protocol."""
+
+
+class ReviewRuleError(ReviewInputError):
+    """Only schema-owned paths, fixed rules and structural counts enter receipts."""
+
+    def __init__(self, code, field, rule, **observations):
+        self.diagnostic_code = code
+        self.detail = {"field": field, "rule": rule, **observations}
+        super().__init__(rule)
+
+
+def require_fields(value, required, path):
+    if not isinstance(value, dict):
+        raise ReviewRuleError("review-object-required", path, "expected JSON object")
+    if set(value) != required:
+        raise ReviewRuleError("review-fields-mismatch", path, "expected exact field set",
+                              missing_fields=sorted(required - value.keys()),
+                              unexpected_count=len(value.keys() - required))
 
 
 def load_review_result(path: Path) -> dict[str, Any]:
@@ -41,48 +67,81 @@ def load_review_result(path: Path) -> dict[str, Any]:
     return loaded
 
 
-def validate_review_result(result: dict[str, Any]) -> None:
-    if set(result) != REQUIRED_RESULT:
-        raise ReviewInputError("review result has unexpected or missing fields")
-    if result["schema_version"] != "5.0" or result["phase_name"] != "review":
-        raise ReviewInputError("review result has an unsupported schema or phase")
+def _validate_review_fields(result, schema_version, finding_fields):
+    require_fields(result, REQUIRED_RESULT, "result")
+    for field, expected in (("schema_version", schema_version), ("phase_name", "review")):
+        if result[field] != expected:
+            raise ReviewRuleError("review-literal-mismatch", f"result.{field}", f"unsupported schema or phase, expected {expected}")
     for field in ("reviewer_id", "summary"):
         if not isinstance(result[field], str) or not result[field].strip():
-            raise ReviewInputError(f"review result {field} must be a non-empty string")
+            raise ReviewRuleError("review-string-required", f"result.{field}", "expected non-empty string")
     if not isinstance(result["findings"], list):
-        raise ReviewInputError("review result findings must be an array")
-    fingerprints: set[str] = set()
-    for finding in result["findings"]:
-        if not isinstance(finding, dict) or set(finding) != REQUIRED_REVIEW_FINDING:
-            raise ReviewInputError("review finding has unexpected or missing fields")
-        for field in (
-            "fingerprint", "origin_severity", "effective_gate", "invariant_id", "last_probe",
-            "statement", "evidence", "recommendation", "subject_kind", "evidence_plane", "category",
-            "evidence_confidence", "impact_scope", "claim_status",
-        ):
+        raise ReviewRuleError("review-array-required", "result.findings", "expected array")
+    for index, finding in enumerate(result["findings"]):
+        path = f"result.findings[{index}]"
+        require_fields(finding, finding_fields, path)
+        for field in sorted(finding_fields):
             if not isinstance(finding[field], str) or not finding[field].strip():
-                raise ReviewInputError(f"review finding {field} must be a non-empty string")
-        if FINGERPRINT.fullmatch(finding["fingerprint"]) is None:
-            raise ReviewInputError("review finding fingerprint must be lowercase SHA-256 hex")
-        if finding["origin_severity"] not in SEVERITIES or finding["effective_gate"] not in GATES:
-            raise ReviewInputError("review finding has an unsupported severity or gate")
+                raise ReviewRuleError("review-string-required", f"{path}.{field}", "expected non-empty string")
+        for field, allowed in (("origin_severity", SEVERITIES), ("effective_gate", GATES)):
+            if finding[field] not in allowed:
+                raise ReviewRuleError("review-enum-invalid", f"{path}.{field}", "value outside allowed enumeration",
+                                      allowed=sorted(allowed))
         try:
             validate_finding_classification(
-                finding["subject_kind"], finding["evidence_plane"], finding["category"]
+                finding["evidence_plane"], finding["category"]
             )
             validate_finding_assessment(
-                finding["origin_severity"],
-                finding["effective_gate"],
-                finding["evidence_plane"],
-                finding["evidence_confidence"],
-                finding["impact_scope"],
-                finding["claim_status"],
+                finding["origin_severity"], finding["effective_gate"], finding["evidence_plane"],
+                finding["evidence_confidence"], finding["impact_scope"], finding["claim_status"],
             )
-        except ValueError as error:
-            raise ReviewInputError(str(error)) from error
-        if finding["fingerprint"] in fingerprints:
-            raise ReviewInputError("review result contains a duplicate fingerprint")
+        except FindingRuleError as error:
+            raise ReviewRuleError("review-finding-rule", f"{path}.{error.field}", error.rule,
+                                  origin_severity=finding["origin_severity"], effective_gate=finding["effective_gate"]) from error
+
+
+def validate_review_result(result: dict[str, Any]) -> None:
+    """Validate the materialized v6 record used by ledger operations."""
+    _validate_review_fields(result, "6.0", REQUIRED_REVIEW_FINDING)
+    fingerprints: set[str] = set()
+    for index, finding in enumerate(result["findings"]):
+        path = f"result.findings[{index}]"
+        fingerprint = finding["fingerprint"]
+        if FINGERPRINT.fullmatch(fingerprint) is None:
+            raise ReviewRuleError("review-fingerprint-format", f"{path}.fingerprint",
+                                  "expected exactly 64 lowercase hexadecimal characters",
+                                  length=len(fingerprint), lowercase_hex=all(c in "abcdef0123456789" for c in fingerprint))
+        if fingerprint in fingerprints:
+            raise ReviewRuleError("review-duplicate-fingerprint", f"{path}.fingerprint",
+                                  "fingerprints must be unique within this result")
         fingerprints.add(finding["fingerprint"])
+
+
+def materialize_review_judgment(judgment, handoff):
+    """Bind verbatim evidence to this snapshot and form the v6 ledger record."""
+    _validate_review_fields(judgment, REVIEW_JUDGMENT_SCHEMA, JUDGMENT_FINDING_FIELDS)
+    text = handoff["artifact_model_view"]
+    findings = []
+    locations = {}
+    seen = set()
+    for index, finding in enumerate(judgment["findings"]):
+        path = f"result.findings[{index}]"
+        quote = finding["evidence"]
+        offset = text.find(quote)
+        if offset < 0:
+            raise ReviewRuleError("evidence-not-in-snapshot", f"{path}.evidence",
+                                  "expected verbatim substring of the dispatched artifact")
+        identity = [FINGERPRINT_SCHEME, handoff["artifact_relative_path"], handoff["snapshot_hash"],
+                    finding["category"], finding["invariant_id"], quote]
+        encoded = json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        fingerprint = hashlib.sha256(encoded).hexdigest()
+        if fingerprint in seen:
+            raise ReviewRuleError("review-duplicate-identity", path, "duplicate grounded finding identity")
+        seen.add(fingerprint)
+        findings.append({**finding, "fingerprint": fingerprint})
+        if text.find(quote, offset + 1) < 0:
+            locations[fingerprint] = text.count("\n", 0, offset) + 1
+    return {**judgment, "schema_version": "6.0", "findings": findings}, locations
 
 
 def _next_finding_id(findings: list[dict[str, Any]]) -> str:
@@ -95,7 +154,7 @@ def _assert_compatible_duplicate(existing: dict[str, Any], incoming: dict[str, A
         if existing[field] != incoming[field]:
             raise ReviewInputError(f"duplicate fingerprint conflicts with immutable finding fields: {field}")
     for field in (
-        "subject_kind", "evidence_plane", "category",
+        "evidence_plane", "category",
         "evidence_confidence", "impact_scope", "claim_status",
     ):
         if existing[field] != incoming[field]:
@@ -149,7 +208,7 @@ def ingest_review(
             existing = existing_by_fingerprint.get(incoming["fingerprint"])
             if existing is None:
                 finding = {
-                    "schema_version": "tui-ledger/v1",
+                    "schema_version": FINDING_SCHEMA_VERSION,
                     "finding_id": _next_finding_id(existing_findings),
                     "run_id": run_id,
                     "fingerprint": incoming["fingerprint"],
@@ -161,7 +220,6 @@ def ingest_review(
                     "repeat_count": 0,
                     "last_probe": incoming["last_probe"],
                     "accepted_risk_decision_ref": "none",
-                    "subject_kind": incoming["subject_kind"],
                     "evidence_plane": incoming["evidence_plane"],
                     "category": incoming["category"],
                     "evidence_confidence": incoming["evidence_confidence"],

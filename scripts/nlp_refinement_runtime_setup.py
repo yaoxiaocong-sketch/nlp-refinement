@@ -96,7 +96,7 @@ def _command_version(command: str) -> str | None:
     return value if result.returncode == 0 and value else None
 
 
-def run(*, plugin_root: Path, apply: bool) -> dict[str, object]:
+def run(*, plugin_root: Path, apply: bool, confirmed_plan_sha256: str | None = None) -> dict[str, object]:
     configuration = _load_configuration(plugin_root)
     if configuration is None:
         return _blocked("BOOTSTRAP_ROOT_OR_RELEASE_UNAVAILABLE")
@@ -130,26 +130,22 @@ def run(*, plugin_root: Path, apply: bool) -> dict[str, object]:
             "interface_versions": [bootstrap.TUI_NATIVE_INTERFACE, bootstrap.CONTROLLER_INTERFACE],
             "completed_stages": ["commands-visible", "runtime-interface-verified"],
         }
-    result = bootstrap.run(
+    return bootstrap.run(
         release_manifest_url=release_manifest_url,
         release_manifest_sha256=release_manifest_sha256,
         plugin_manifest=manifest,
         apply=apply,
+        confirmed_plan_sha256=confirmed_plan_sha256,
     )
-    if result.get("status") == "PLAN_READY":
-        return result | {
-            "release_manifest_url": release_manifest_url,
-            "release_manifest_sha256": release_manifest_sha256,
-        }
-    return result
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Prepare or apply the Plugin-owned pinned NLP-refinement CLI installation.")
     parser.add_argument("--plugin-root", type=Path, required=True)
     parser.add_argument("--apply", action="store_true", help="Install only after the user confirms the displayed plan.")
+    parser.add_argument("--confirmed-plan-sha256", help="Digest returned by the confirmed setup preview.")
     args = parser.parse_args(argv)
-    result = run(plugin_root=args.plugin_root, apply=args.apply)
+    result = run(plugin_root=args.plugin_root, apply=args.apply, confirmed_plan_sha256=args.confirmed_plan_sha256)
     print(json.dumps(result, sort_keys=True))
     return 0 if result["status"] in {"ALREADY_INSTALLED", "PLAN_READY", "INSTALLED"} else 2
 

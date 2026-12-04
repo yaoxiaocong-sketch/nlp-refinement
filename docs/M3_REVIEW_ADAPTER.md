@@ -1,12 +1,19 @@
 # M3 Review Phase Adapter
 
 > **Status:** current low-level review-adapter reference. The TUI workflow
-> uses its stricter transient-file handoff before recording a review.
+> sends an inline judgment contract and records a locally materialized v6 result.
 
 ## Boundary
 
-M3 does not call a model. The TUI reviewer contract or another external human
-or model may submit a pre-redacted JSON result through:
+The batch reviewer returns `review-judgment/v2` without a fingerprint. After checking the closed schema and literal evidence against the dispatched snapshot, the root computes each fingerprint as SHA-256 over the compact UTF-8 JSON array below (no ASCII escaping, whitespace separators, or text normalization).
+
+```text
+["snapshot-finding/v2", artifact_relative_path, snapshot_hash, category, invariant_id, evidence]
+```
+
+An identical tuple in the same result rejects the phase. Explanatory wording, finding order and attempt ID do not enter the digest. A different quote or invariant produces a different key even when a human considers the underlying concerns equivalent. The receipt records the scheme and the digest of the original model response. The accepted review contains the local fingerprints.
+
+The low-level adapter also accepts a pre-materialized v6 result through:
 
 ```sh
 nlp-refinement review --run-id <run-id> \
@@ -14,18 +21,13 @@ nlp-refinement review --run-id <run-id> \
   --redaction-status caller-attested-redacted
 ```
 
-The adapter validates the strict v5 result schema before writing. Every finding
-must declare `subject_kind`, `evidence_plane`, and `category`. It records the
+The adapter validates the strict v6 result schema before writing. Every finding
+must declare `category` and `evidence_plane`. It records the
 submitted JSON as a review artifact, creates structured findings, and
 transitions `READY -> REVIEWING -> TRIAGING`. It does not call tools found in
 the review result or in the target artifacts.
 
-`nl_artifact` identifies the JSON, Markdown, prompt, manifest, or other NL
-artifact being reviewed. `nl_host_boundary` identifies an observed claim about
-how a host loads or interprets that artifact; it is not a finding about host
-or support-code implementation. The latter is outside the v5 review scope.
-Static format, schema, layout, and reference categories require `static`
-evidence. Host-boundary categories require `runtime` or `hybrid` evidence.
+Each category limits which evidence planes can support the finding. See [the taxonomy](M6_FINDING_TAXONOMY.md).
 
 Those state transitions, the artifact, and all finding changes are one SQLite
 transaction. A rejected planned finding rolls the whole review phase back to
@@ -36,7 +38,7 @@ its original READY run rather than leaving an intermediate REVIEWING state.
 The adapter owns IDs and writes. It assigns `F-001`, `F-002`, and so on;
 the external reviewer cannot pick them. A matching fingerprint for an **open**
 finding increments `repeat_count`, records a new review-artifact reference, and
-updates `last_probe`. Severity, gate, invariant, subject kind, evidence plane,
+updates `last_probe`. Severity, gate, invariant, evidence plane,
 and category must exactly match the existing finding, otherwise the input is
 rejected before any state transition.
 
@@ -46,7 +48,7 @@ outcome: a later integrity gate must still consider the finding, its evidence,
 high-risk assumptions, and acceptance traces.
 
 M3 deduplicates exact fingerprints only. It cannot prove that differently
-worded concerns are semantically identical, and treats the reviewer's proposed
+worded concerns are semantically identical, and treats a directly imported v6
 fingerprint as untrusted structured input. A later independent review or
 reclassification phase must provide that stronger semantic evidence.
 

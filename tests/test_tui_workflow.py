@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -19,6 +20,7 @@ from nlp_refinement.tui_workflow import (
     SnapshotStaleError,
     WorkflowStateError,
     WorkflowValidationError,
+    _generate_unified_diff,
     build_child_contract,
     build_proposal_handoff,
     build_proposal_assessment_handoff,
@@ -86,7 +88,7 @@ class TuiWorkflowTests(unittest.TestCase):
         self.temporary_directory.cleanup()
 
     def _accept_review(self) -> dict[str, object]:
-        review = json.loads((ROOT / "fixtures/v5/review-result.json").read_text(encoding="utf-8"))
+        review = json.loads((ROOT / "fixtures/v6/review-result.json").read_text(encoding="utf-8"))
         return ingest_review(
             self.store,
             self.run_id,
@@ -108,125 +110,47 @@ class TuiWorkflowTests(unittest.TestCase):
 
     def test_child_contracts_are_closed_and_derived_from_the_phase_validators(self) -> None:
         proposer = build_child_contract("proposer")
-        self.assertEqual(proposer["contract_version"], "tui-child-contract/v6")
-        self.assertEqual(proposer["output_schema"], "proposal-draft/v2")
-        self.assertEqual(
-            set(proposer["top_level_fields"]),
-            {
-                "schema_version", "phase_name", "proposer_id", "summary",
-                "base_snapshot_hash", "review_artifact_id", "no_target_write_attestation",
-                "proposals",
-            },
-        )
-        self.assertEqual(
-            set(proposer["collection_item_fields"]["proposals"]),
-            {
-                "finding_id", "target_reference", "exact_old_text", "replacement_text", "rationale",
-                "target_invariants", "causal_claim", "causal_evidence_refs",
-                "authorization_basis", "verification_plan", "regression_plan",
-                "known_risks", "alternatives_considered", "claims_not_yet_verified",
-            },
-        )
-        self.assertIn("required_target_invariant_by_finding", proposer["semantic_requirements"][0])
-        self.assertEqual(
-            proposer["top_level_literal_fields"],
-            {
-                "schema_version": "proposal-draft/v2",
-                "phase_name": "proposal-draft",
-                "no_target_write_attestation": True,
-            },
-        )
-
-        self.assertEqual(
-            proposer["field_constraints"]["proposals"],
-            {
-                "string_fields": [
-                    "alternatives_considered", "causal_claim", "claims_not_yet_verified",
-                    "exact_old_text", "known_risks", "rationale", "regression_plan",
-                    "target_reference", "verification_plan",
-                ],
-                "nonempty_string_array_fields": ["causal_evidence_refs", "target_invariants"],
-                "literal_fields": {"authorization_basis": "review-only-human-application"},
-            },
-        )
-        self.assertEqual(
-            proposer["edit_intent_requirements"],
-            {
-                "target_reference_must_equal_artifact": True,
-                "exact_old_text_must_match_once": True,
-                "replacement_text_may_be_empty": True,
-                "root_generates_unified_diff": True,
-            },
-        )
+        self.assertEqual(proposer["output_schema"], "proposal-intent/v1")
+        self.assertEqual(set(proposer["top_level_fields"]),
+                         {"schema_version", "summary", "no_target_write_attestation", "proposals"})
+        fields = set(proposer["collection_item_fields"]["proposals"])
+        self.assertTrue({"finding_id", "exact_old_text", "replacement_text", "additional_target_invariants"} <= fields)
+        self.assertFalse(fields & {"target_reference", "causal_evidence_refs", "unified_diff", "authorization_basis"})
         assessor = build_child_contract("proposal-assessor")
-        self.assertEqual(assessor["output_schema"], "proposal-assessment/v1")
-        self.assertEqual(
-            assessor["top_level_literal_fields"],
-            {"schema_version": "proposal-assessment/v1", "phase_name": "proposal-assessment"},
-        )
-        self.assertEqual(
-            assessor["field_constraints"]["assessments"],
-            {
-                "nonempty_string_fields": ["finding_id", "assessor_id"],
-                "nonempty_string_array_fields": ["evidence_refs"],
-                "literal_fields": {"runtime_effectiveness": "unverified"},
-                "enum_fields": {
-                    "recommendation": ["recommend", "needs-user-decision", "not-recommended"],
-                },
-                "same_as_top_level_fields": {"assessor_id": "assessor_id"},
-            },
-        )
-        self.assertIn("draft_sha256", " ".join(assessor["semantic_requirements"]))
+        self.assertEqual(assessor["output_schema"], "assessment-judgment/v1")
+        self.assertEqual(set(assessor["top_level_fields"]), {"schema_version", "assessments"})
+        self.assertEqual(set(assessor["collection_item_fields"]["assessments"]),
+                         {"finding_id", "reason", "recommendation", "scores"})
         reviewer = build_child_contract("reviewer")
-        self.assertEqual(reviewer["output_schema"], "review-result/v5")
+        self.assertEqual(reviewer["contract_version"], "tui-child-contract/v9")
+        self.assertEqual(reviewer["output_schema"], "review-judgment/v2")
         self.assertIn("findings", reviewer["collection_item_fields"])
         review_schema = json.loads(
-            (ROOT / "nlp_refinement/resources/schemas/v5/review-result.schema.json").read_text(encoding="utf-8")
+            (ROOT / "nlp_refinement/resources/schemas/v6/review-result.schema.json").read_text(encoding="utf-8")
         )
         self.assertEqual(set(reviewer["top_level_fields"]), set(review_schema["properties"]))
         self.assertEqual(
             set(reviewer["collection_item_fields"]["findings"]),
-            set(review_schema["properties"]["findings"]["items"]["properties"]),
+            set(review_schema["properties"]["findings"]["items"]["properties"]) - {"fingerprint"},
         )
         self.assertEqual(
             reviewer["top_level_literal_fields"],
-            {"schema_version": "5.0", "phase_name": "review"},
+            {"schema_version": "review-judgment/v2", "phase_name": "review"},
         )
         constraints = reviewer["field_constraints"]["findings"]
-        self.assertEqual(constraints["pattern_fields"]["fingerprint"], "[a-f0-9]{64}")
+        self.assertNotIn("fingerprint", constraints["nonempty_string_fields"])
         self.assertEqual(
             set(constraints["enum_fields"]),
             {
-                "origin_severity", "effective_gate", "subject_kind", "evidence_plane",
+                "origin_severity", "effective_gate", "evidence_plane",
                 "category", "evidence_confidence", "impact_scope", "claim_status",
             },
         )
-        self.assertEqual(
-            constraints["classification_by_subject_kind"]["nl_artifact"]["allowed_categories"],
-            [
-                "format_and_encoding",
-                "layout_and_discovery",
-                "reference_integrity",
-                "safety_and_governance",
-                "schema_contract",
-                "semantic_workflow",
-                "verification_design",
-            ],
-        )
-        self.assertNotIn(
-            "safety_behavior",
-            constraints["classification_by_subject_kind"]["nl_artifact"]["allowed_categories"],
-        )
-        self.assertEqual(
-            constraints["classification_by_subject_kind"]["nl_host_boundary"]["allowed_categories"],
-            [
-                "instruction_adherence",
-                "load_and_discovery",
-                "outcome_verification",
-                "safety_behavior",
-                "state_behavior",
-            ],
-        )
+        allowed = constraints["allowed_evidence_by_category"]
+        self.assertEqual(len(allowed), 12)
+        self.assertEqual(allowed["reference_integrity"], ["static"])
+        self.assertEqual(allowed["semantic_workflow"], ["static", "hybrid"])
+        self.assertEqual(allowed["instruction_adherence"], ["runtime", "hybrid"])
         self.assertIn("P0 requires effective_gate blocking", " ".join(reviewer["semantic_requirements"]))
         with self.assertRaisesRegex(WorkflowStateError, "unsupported child role"):
             build_child_contract("repairer")
@@ -415,6 +339,34 @@ class TuiWorkflowTests(unittest.TestCase):
         with self.assertRaises(WorkflowValidationError) as raised:
             validate_proposal_draft(draft, handoff)
         self.assertEqual(raised.exception.diagnostic_code, "edit-old-text-not-found")
+
+    def test_diff_round_trips_end_of_file_bytes(self) -> None:
+        cases = (
+            ("keep LF", "旧句\n", "新句\n"),
+            ("keep missing LF", "旧句", "新句"),
+            ("add LF only", "旧句", "旧句\n"),
+            ("remove LF only", "旧句\n", "旧句"),
+            ("unchanged last line", "旧句\n末行", "新句\n末行"),
+            ("CRLF before last line", "标题\r\n旧句", "标题\r\n新句"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            copy = Path(directory) / "AGENTS.md"
+            for label, original, expected in cases:
+                with self.subTest(label=label):
+                    diff = _generate_unified_diff(
+                        artifact=original, relative_path=copy.name,
+                        old_text=original, replacement_text=expected,
+                    ).encode("utf-8")
+                    # Apply only to this disposable copy, in both directions so the
+                    # original and proposed EOF states each have a byte-level oracle.
+                    copy.write_bytes(original.encode("utf-8"))
+                    for flags, content in (([], expected), (["--reverse"], original)):
+                        applied = subprocess.run(
+                            ["git", "apply", "--no-index", "--whitespace=nowarn", *flags, "-"],
+                            cwd=directory, input=diff, capture_output=True,
+                        )
+                        self.assertEqual(applied.returncode, 0, applied.stderr)
+                        self.assertEqual(copy.read_bytes(), content.encode("utf-8"))
 
     def test_draft_rejects_an_ambiguous_or_noop_edit_before_diff_generation(self) -> None:
         self._accept_review()

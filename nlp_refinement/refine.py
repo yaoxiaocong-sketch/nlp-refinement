@@ -35,7 +35,7 @@ PROJECT_KEY_DOMAIN = "nlp-refinement/project-key/v4\\0"
 
 def default_state_root() -> Path:
     configured = os.environ.get("NLP_REFINEMENT_CONTROLLER_STATE_ROOT") or os.environ.get("NLP_REFINEMENT_STATE_ROOT")
-    return Path(configured).expanduser() if configured else Path("~/.codex/nlp-refinement-batch-exec").expanduser()
+    return Path(configured).expanduser() if configured else Path("~/.codex/nlp-refinement-batch-exec-v2").expanduser()
 
 
 def project_identity(project_dir: Path, explicit_project_id: str | None) -> tuple[str, str]:

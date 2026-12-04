@@ -19,8 +19,8 @@ The first setup flow is:
    interface and complete subcommand set.
 2. Fetch and hash-check only the pinned release manifest and produce
    `PLAN_READY`; this does not install anything.
-3. Show the user the exact version and hashes.
-4. Only after explicit confirmation, fetch and hash-check the wheel, its exact
+3. Show the version, pinned hashes, interpreter, user site, scripts directory and plan SHA-256.
+4. After confirmation, pass the displayed digest with `--apply --confirmed-plan-sha256 <digest>`. The bootstrap recomputes the plan and stops before fetching the wheel if it changed. On a match, verify the wheel hash, its exact
    byte size, and its embedded package metadata, then run
    `python -m pip install --user --no-deps --no-index <verified-wheel>`.
 5. Check the installed command on `PATH`, then run the exact installed

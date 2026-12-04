@@ -1,6 +1,6 @@
 # M0 Protocol Baseline
 
-> **Status:** retained review-result/v5 protocol reference. Current durable
+> **Status:** retained v5 run protocol reference with v6 review records. Current durable
 > state is `tui-ledger/v1`; this document does not define a separate user
 > entrypoint or retain proposal v5 compatibility.
 

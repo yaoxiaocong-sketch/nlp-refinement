@@ -26,7 +26,14 @@ The two entry points share owner-local state under `~/.codex/nlp-refinement-batc
 
 ## Installation and verification
 
-The Plugin includes a hash-pinned setup procedure, `$nlp-refine-setup`. For a development build, install its wheel into an isolated environment and put that environment's bin directory on PATH. Verify `nlp-refinement-controller runtime-identity` reports the expected executable and `nlp-refinement-batch-codex-exec/v1` interface. Use the matching Plugin build. Development release records identify the intended wheel; availability on a public release is a separate step.
+Install the Plugin from the project's Codex marketplace:
+
+```sh
+codex plugin marketplace add https://github.com/yaoxiaocong-sketch/nlp-refinement.git
+codex plugin add nlp-refinement-cli@nlp-refinement
+```
+
+In a new Codex session, use `$nlp-refine-setup` to preview and confirm the pinned CLI installation. For a terminal-only installation, install `nlp-refinement-cli==0.17.0` from PyPI. Verify that `nlp-refinement-controller runtime-identity` reports version `0.17.0`, the intended executable and interface `nlp-refinement-batch-codex-exec/v1`.
 
 ```sh
 python3 -m unittest discover -s tests -v

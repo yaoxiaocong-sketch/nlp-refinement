@@ -70,24 +70,33 @@ class BatchTests(unittest.TestCase):
         self.before_return = lambda role, rows: None
         self.after_return = lambda role, final: final
 
-    def turn(self, prompt):
+    def turn(self, prompt, *, instructions):
         p = json.loads(prompt)
         self.assertNotIn(str(self.root), prompt.decode())
         self.assertNotIn(str(self.state), prompt.decode())
         role = p["role"]
         self.calls.append((role, len(p["items"])))
+        if role == "reviewer":
+            refs = {item["member_ref"] for item in p["items"]}
+            self.assertEqual(set(p["response_shape"]["items"]), refs)
+            self.assertIn("empty findings", p["instructions"])
+            self.assertIn("where the actor obtains it", instructions)
+            self.assertNotIn("where the actor obtains it", json.dumps(p["contract"]))
+        else:
+            self.assertIsInstance(p["response_shape"]["items"], list)
+            self.assertEqual(instructions, codex_exec.INSTRUCTIONS)
         rows = []
         for item in p["items"]:
             result = result_for(role, item)
             if role == "reviewer" and item["artifact_model_view"] == "clean\n":
                 result["findings"] = []
             if role == "reviewer":
-                row = dict(run_id=item["run_id"], snapshot_hash=item["snapshot_hash"], result=result)
-            else:
-                row = dict(member_ref=item["member_ref"], result=result)
-            rows.append(row)
+                self.assertEqual(p["version"], "batch-exec/v3")
+                self.assertEqual(set(item), {"member_ref", "artifact_relative_path", "artifact_model_view", "review_schema"})
+            rows.append(dict(member_ref=item["member_ref"], result=result))
         self.before_return(role, rows)
-        final = codex_exec.Final("thread-" + str(len(self.calls)), json.dumps({"items": rows}).encode())
+        items = {row["member_ref"]: row["result"] for row in rows} if role == "reviewer" else rows
+        final = codex_exec.Final("thread-" + str(len(self.calls)), json.dumps({"items": items}).encode())
         return self.after_return(role, final)
 
     def cli(self, *args, expected=0):
@@ -148,13 +157,22 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(receipt["review_schema"], "review-judgment/v2")
         self.assertEqual(receipt["fingerprint_scheme"], "snapshot-finding/v2")
         self.assertEqual(receipt["output_sha256"], codex_exec.digest(outputs[0]))
-        for row in json.loads(outputs[0])["items"]:
-            for finding in row["result"]["findings"]:
+        self.assertEqual(receipt["packet_version"], "batch-exec/v3")
+        self.assertEqual(receipt["instructions_sha256"], codex_exec.digest(codex_exec.REVIEWER_INSTRUCTIONS.encode()))
+        for ref, judgment in json.loads(outputs[0])["items"].items():
+            for finding in judgment["findings"]:
                 self.assertNotIn("fingerprint", finding)
-            stored = ledger.list_findings(row["run_id"])
+            self.assertRegex(ref, "^[0-9a-f]{16}$")
+            dispatch = next(e["payload"] for e in events if e["event_type"] == "phase-dispatch")
+            binding = dispatch["member_bindings"][ref]
+            self.assertEqual(binding, receipt["member_bindings"][ref])
+            summary = next(s for s in result["artifact_summaries"] if s["run_id"] == binding["run_id"])
+            self.assertEqual(binding["artifact_relative_path"], summary["relative_path"])
+            self.assertEqual(binding["snapshot_hash"], summary["snapshot_hash"])
+            stored = ledger.list_findings(binding["run_id"])
             for finding in stored:
                 self.assertRegex(finding["fingerprint"], "^[a-f0-9]{64}$")
-            self.assertEqual(len(stored), len(row["result"]["findings"]))
+            self.assertEqual(len(stored), len(judgment["findings"]))
 
     def test_root_binds_reordered_members_and_preserves_independent_recommendation(self):
         from nlp_refinement.tui_workflow import proposal_draft_hash
@@ -267,6 +285,75 @@ class BatchTests(unittest.TestCase):
         for row in failed["artifact_summaries"]:
             self.assertIsNone(db.phase_record(row["run_id"], "proposer"))
 
+    def test_reviewer_binding_errors_reject_entire_batch(self):
+        def swap_results(rows):
+            rows[0]["result"], rows[-1]["result"] = rows[-1]["result"], rows[0]["result"]
+
+        cases = [
+            ("unknown", lambda rows: rows[0].update(member_ref="unknown"), "invalid-member-binding"),
+            ("extra", lambda rows: rows.append(dict(member_ref="foreign", result={})), "invalid-member-binding"),
+            ("null", lambda rows: rows[0].update(result=None), "invalid-member-shape"),
+            ("empty object", lambda rows: rows[0].update(result={}), "review-fields-mismatch"),
+            ("empty summary", lambda rows: rows[0]["result"].update(summary=" "), "review-string-required"),
+            ("missing", lambda rows: rows.pop(), "incomplete-member-coverage"),
+
+            ("wrong evidence", swap_results, "evidence-not-in-snapshot"),
+        ]
+        for label, corrupt, expected in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as d:
+                self.state = Path(d) / "state"
+                self.calls.clear()
+                self.before_return = lambda role, rows: corrupt(rows) if role == "reviewer" else None
+                failed = self.cli("start", expected=2)
+                self.assertEqual(failed["diagnostic"], expected)
+                self.assertEqual(self.calls, [("reviewer", 3)])
+                self.assertTrue(all(s["review"]["artifact_id"] is None for s in failed["artifact_summaries"]))
+
+    def test_reviewer_rejects_duplicate_wire_key_and_list_envelope(self):
+        def duplicate(slots):
+            key = next(iter(slots))
+            return '{"items":{' + json.dumps(key) + ':null,' + json.dumps(slots)[1:] + '}'
+
+        def legacy_list(slots):
+            return json.dumps({"items": [{"member_ref": k, "result": v} for k, v in slots.items()]})
+
+        for encode, code in [(duplicate, "duplicate-json-key"), (legacy_list, "invalid-batch-shape")]:
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as d:
+                self.state = Path(d) / "state"
+                self.calls.clear()
+                def corrupt(role, final):
+                    slots = json.loads(final.output)["items"]
+                    return codex_exec.Final(final.thread, encode(slots).encode())
+                self.after_return = corrupt
+                failed = self.cli("start", expected=2)
+                self.assertEqual(failed["diagnostic"], code)
+                self.assertEqual(self.calls, [("reviewer", 3)])
+                self.assertTrue(all(s["review"]["artifact_id"] is None for s in failed["artifact_summaries"]))
+
+    def test_six_dispatched_files_require_six_judgments(self):
+        for folder in ("third", "fourth", "fifth"):
+            directory = self.root / folder
+            directory.mkdir()
+            (directory / "AGENTS.md").write_text("clean\n")
+        result = self.cli("start")
+        self.assertEqual(self.calls, [("reviewer", 6), ("proposer", 2), ("proposal-assessor", 2)])
+        self.assertEqual(result["workflow_status"], "COMPLETE")
+        self.assertEqual(sum(s["review"]["finding_count"] == 0 for s in result["artifact_summaries"]), 4)
+
+    def test_reviewer_rejects_previous_attempt_ref_and_recovers(self):
+        previous = []
+        def replay(role, rows):
+            if role == "reviewer":
+                previous.append(rows[0]["member_ref"])
+                rows[0]["member_ref"] = previous[0] if len(previous) > 1 else "unknown"
+        self.before_return = replay
+        for command in ("start", "resume"):
+            self.assertEqual(self.cli(command, expected=2)["diagnostic"], "invalid-member-binding")
+        self.assertNotEqual(*previous)
+        self.assertEqual(self.calls, [("reviewer", 3), ("reviewer", 3)])
+        self.before_return = lambda role, rows: None
+        self.assertEqual(self.cli("resume")["workflow_status"], "COMPLETE")
+
     def test_previous_attempt_member_ref_cannot_be_replayed_on_resume(self):
         rejected = []
         def stale(role, rows):
@@ -368,6 +455,15 @@ class BatchTests(unittest.TestCase):
         self.before_return = corrupt
         failed = self.cli("start", expected=2)
         self.assertEqual(failed["diagnostic"], "evidence-not-in-snapshot")
+        self.assertEqual(self.calls, [("reviewer", 3)])
+        self.assertTrue(all(r["review"]["artifact_id"] is None for r in failed["artifact_summaries"]))
+
+    def test_p2_blocking_rejects_the_entire_reviewer_batch(self):
+        def corrupt(role, rows):
+            rows[-1]["result"]["findings"][0].update(origin_severity="P2", effective_gate="blocking")
+        self.before_return = corrupt
+        failed = self.cli("start", expected=2)
+        self.assertEqual(failed["diagnostic_detail"]["rule"], "P2 cannot use blocking gate")
         self.assertEqual(self.calls, [("reviewer", 3)])
         self.assertTrue(all(r["review"]["artifact_id"] is None for r in failed["artifact_summaries"]))
 

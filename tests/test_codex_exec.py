@@ -10,6 +10,9 @@ from nlp_refinement import codex_exec
 class TransportTests(unittest.TestCase):
     def turn(self, events, output=b"{}\n", returncode=0):
         def run(argv, *, cwd, input, **kwargs):
+            config = next(arg for arg in argv if arg.startswith("model_instructions_file="))
+            path = Path(json.loads(config.split("=", 1)[1]))
+            self.assertEqual(path.read_text(), codex_exec.REVIEWER_INSTRUCTIONS)
             self.assertEqual(input, b"packet")
             self.assertEqual(argv[1:3], ["--no-daemon", "exec"])
             self.assertIn("--ignore-user-config", argv)
@@ -18,7 +21,7 @@ class TransportTests(unittest.TestCase):
             Path(argv[argv.index("-o") + 1]).write_bytes(output)
             return subprocess.CompletedProcess(argv, returncode, b"\n".join(json.dumps(e).encode() for e in events), b"")
         with patch("shutil.which", return_value="/bin/codex"), patch("subprocess.run", side_effect=run):
-            return codex_exec.execute(b"packet")
+            return codex_exec.execute(b"packet", instructions=codex_exec.REVIEWER_INSTRUCTIONS)
 
     def test_receipt_requires_matching_final_and_rejects_tool_events(self):
         events = [{"type": "thread.started", "thread_id": "abc"}, {"type": "turn.started"},

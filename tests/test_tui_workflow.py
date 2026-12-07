@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from nlp_refinement import codex_exec
 from nlp_refinement.refine import project_identity, project_key
 from nlp_refinement.review_adapter import ingest_review
 from nlp_refinement.patch_proposal_adapter import (
@@ -15,7 +16,7 @@ from nlp_refinement.patch_proposal_adapter import (
     ingest_patch_proposal,
     validate_patch_proposal,
 )
-from nlp_refinement.state_store import StateStore
+from nlp_refinement.state_store import FindingRuleError, StateStore, validate_finding_assessment
 from nlp_refinement.tui_workflow import (
     SnapshotStaleError,
     WorkflowStateError,
@@ -122,7 +123,10 @@ class TuiWorkflowTests(unittest.TestCase):
         self.assertEqual(set(assessor["collection_item_fields"]["assessments"]),
                          {"finding_id", "reason", "recommendation", "scores"})
         reviewer = build_child_contract("reviewer")
-        self.assertEqual(reviewer["contract_version"], "tui-child-contract/v9")
+        self.assertEqual(reviewer["contract_version"], "tui-child-contract/v12")
+        guidance = " ".join(reviewer["semantic_requirements"])
+        for boundary in ("delegates a check", "action the reader must take", "preserves behavior"):
+            self.assertIn(boundary, guidance)
         self.assertEqual(reviewer["output_schema"], "review-judgment/v2")
         self.assertIn("findings", reviewer["collection_item_fields"])
         review_schema = json.loads(
@@ -151,9 +155,37 @@ class TuiWorkflowTests(unittest.TestCase):
         self.assertEqual(allowed["reference_integrity"], ["static"])
         self.assertEqual(allowed["semantic_workflow"], ["static", "hybrid"])
         self.assertEqual(allowed["instruction_adherence"], ["runtime", "hybrid"])
-        self.assertIn("P0 requires effective_gate blocking", " ".join(reviewer["semantic_requirements"]))
+        self.assertIn("P0 requires direct or corroborated evidence", guidance)
         with self.assertRaisesRegex(WorkflowStateError, "unsupported child role"):
             build_child_contract("repairer")
+
+    def test_reviewer_gate_table_matches_root_for_every_severity_and_gate(self):
+        contract = build_child_contract("reviewer")
+        findings = contract["field_constraints"]["findings"]
+        expected = {
+            "P0": ["blocking"],
+            "P1": ["blocking", "needs-user-decision"],
+            "P2": ["needs-user-decision", "recordable-risk"],
+            "P3": ["recordable-risk"],
+        }
+        self.assertEqual(findings["allowed_gates_by_severity"], expected)
+        for severity in findings["enum_fields"]["origin_severity"]:
+            for gate in findings["enum_fields"]["effective_gate"]:
+                with self.subTest(severity=severity, gate=gate):
+                    args = (severity, gate, "static", "E2-direct", "single-artifact", "direct-static")
+                    if gate in expected[severity]:
+                        validate_finding_assessment(*args)
+                    else:
+                        with self.assertRaises(FindingRuleError) as rejected:
+                            validate_finding_assessment(*args)
+                        self.assertEqual(rejected.exception.field, "effective_gate")
+        for method in ("who produces it", "what happens if it is unavailable",
+                       "the same object used later"):
+            self.assertIn(method, codex_exec.REVIEWER_INSTRUCTIONS)
+            self.assertNotIn(method, codex_exec.INSTRUCTIONS)
+            self.assertNotIn(method, " ".join(contract["semantic_requirements"]))
+            for role in ("proposer", "proposal-assessor"):
+                self.assertNotIn(method, " ".join(build_child_contract(role)["semantic_requirements"]))
 
     def test_patch_proposal_rejects_retired_v5_schema(self) -> None:
         proposal = json.loads((ROOT / "fixtures/v6/patch-proposal-result.json").read_text(encoding="utf-8"))

@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from nlp_refinement.state_store import (
+    FINDING_GATES as GATES,
     FINDING_SCHEMA_VERSION,
+    FINDING_SEVERITIES as SEVERITIES,
     FindingRuleError,
     StateStore,
     validate_finding_assessment,
@@ -19,8 +21,6 @@ from nlp_refinement.state_store import (
 
 
 FINGERPRINT = re.compile(r"[a-f0-9]{64}")
-SEVERITIES = {"P0", "P1", "P2", "P3"}
-GATES = {"blocking", "needs-user-decision", "recordable-risk"}
 REQUIRED_RESULT = {"schema_version", "phase_name", "reviewer_id", "summary", "findings"}
 REQUIRED_REVIEW_FINDING = {
     "fingerprint", "origin_severity", "effective_gate", "invariant_id", "last_probe",

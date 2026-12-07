@@ -74,8 +74,14 @@ FINAL_STATES = {
 ARTIFACT_KINDS = {"review", "proposal"}
 ARTIFACT_ACTORS = {"reviewer", "proposer", "proposal-assessor"}
 REDACTION_STATUSES = {"system-metadata", "caller-attested-redacted"}
-FINDING_SEVERITIES = {"P0", "P1", "P2", "P3"}
-FINDING_GATES = {"blocking", "needs-user-decision", "recordable-risk"}
+ALLOWED_GATES_BY_SEVERITY = {
+    "P0": ("blocking",),
+    "P1": ("blocking", "needs-user-decision"),
+    "P2": ("needs-user-decision", "recordable-risk"),
+    "P3": ("recordable-risk",),
+}
+FINDING_SEVERITIES = frozenset(ALLOWED_GATES_BY_SEVERITY)
+FINDING_GATES = frozenset(gate for gates in ALLOWED_GATES_BY_SEVERITY.values() for gate in gates)
 FINDING_STATUSES = {"open"}
 FINDING_SCHEMA_VERSION = "ledger-finding/v2"
 FINDING_EVIDENCE_PLANES = {"static", "runtime", "hybrid"}
@@ -165,20 +171,18 @@ def validate_finding_assessment(
     ):
         field = "claim_status" if claim_status != "corroborated" else "evidence_plane"
         raise FindingRuleError(field, "E3-corroborated evidence requires corroborated claim_status and hybrid evidence")
-    if severity == "P0":
-        if effective_gate != "blocking":
-            raise FindingRuleError("effective_gate", "P0 requires blocking gate")
-        if evidence_confidence == "E1-inferred":
-            raise FindingRuleError("evidence_confidence", "P0 requires direct or corroborated evidence")
-    elif severity == "P1":
-        if effective_gate == "recordable-risk":
-            raise FindingRuleError("effective_gate", "P1 cannot use recordable-risk gate")
-    elif severity == "P2":
-        if effective_gate == "blocking":
-            raise FindingRuleError("effective_gate", "P2 cannot use blocking gate")
-    elif severity == "P3":
-        if effective_gate != "recordable-risk":
-            raise FindingRuleError("effective_gate", "P3 requires recordable-risk gate")
+    if not isinstance(severity, str) or severity not in FINDING_SEVERITIES:
+        raise FindingRuleError("origin_severity", "unknown finding severity")
+    if not isinstance(effective_gate, str) or effective_gate not in FINDING_GATES:
+        raise FindingRuleError("effective_gate", "unknown finding gate")
+    allowed_gates = ALLOWED_GATES_BY_SEVERITY[severity]
+    if effective_gate not in allowed_gates:
+        if len(allowed_gates) == 1:
+            raise FindingRuleError("effective_gate", f"{severity} requires {allowed_gates[0]} gate")
+        raise FindingRuleError("effective_gate", f"{severity} cannot use {effective_gate} gate")
+    if severity == "P0" and evidence_confidence == "E1-inferred":
+        raise FindingRuleError("evidence_confidence", "P0 requires direct or corroborated evidence")
+
 
 ALLOWED_TRANSITIONS = {
     "DRAFT": {"READY"},

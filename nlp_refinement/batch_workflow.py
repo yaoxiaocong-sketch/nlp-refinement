@@ -71,75 +71,92 @@ def safe_strings(value):
 
 def handoff(store, root, item, role):
     run_id = item["child_run_id"]
+    revision = store.get_run(run_id)["revision"]
     if role == "reviewer":
         data = build_reviewer_handoff(store, root, run_id)
     else:
-        revision = store.get_run(run_id)["revision"]
         data = build_proposal_handoff(store, root, run_id)
         if role == "proposal-assessor":
             data = build_proposal_assessment_handoff(store.phase_record(run_id, "proposer"), data)
-        data["run_revision"] = revision
+    data["run_revision"] = revision
     safe_strings(data)
     return data
 
 
 def dispatch_members(inputs, role, attempt):
-    if role == "reviewer":
-        return list(inputs.values()), {}
     items, bindings = [], {}
     for run_id, data in inputs.items():
-        binding = {"run_id": run_id, "run_revision": data["run_revision"], "snapshot_hash": data["snapshot_hash"],
-                   "review_artifact_id": data["review_artifact_id"]}
+        binding = {"run_id": run_id, "run_revision": data["run_revision"], "snapshot_hash": data["snapshot_hash"]}
+        if role == "reviewer":
+            binding["artifact_relative_path"] = data["artifact_relative_path"]
+        else:
+            binding["review_artifact_id"] = data["review_artifact_id"]
         if role == "proposal-assessor":
             binding["draft_sha256"] = data["draft_sha256"]
         ref = digest(canonical([attempt, role, binding]).encode())[:16]
         if ref in bindings:
             raise TurnError("member-reference-collision")
         bindings[ref] = binding
-        findings = [{k: v for k, v in f.items() if k != "evidence_refs"} for f in data["validated_findings"]]
         item = {"member_ref": ref, "artifact_relative_path": data["artifact_relative_path"],
-                "artifact_model_view": data["artifact_model_view"], "validated_findings": findings}
+                "artifact_model_view": data["artifact_model_view"]}
+        if role == "reviewer":
+            item["review_schema"] = data["review_schema"]
+        else:
+            item["validated_findings"] = [
+                {k: v for k, v in finding.items() if k != "evidence_refs"} for finding in data["validated_findings"]
+            ]
         if role == "proposal-assessor":
             item["proposal_draft"] = data["proposal_draft"]
         items.append(item)
     return items, bindings
 
 
-def validate_rows(raw, inputs, role, bindings):
+def reviewer_results(slots, bindings):
+    if slots.keys() - bindings.keys():
+        raise TurnError("invalid-member-binding", field="items", rule="unknown member")
+    if slots.keys() != bindings.keys():
+        raise TurnError("incomplete-member-coverage", field="items", expected_count=len(bindings),
+                        received_count=len(slots))
+    results = {}
+    for ref, judgment in slots.items():
+        run_id = bindings[ref]["run_id"]
+        if not isinstance(judgment, dict):
+            raise TurnError("invalid-member-shape", run_id=run_id, field="result", rule="expected JSON object")
+        results[run_id] = judgment
+    return results
+
+
+def validate_rows(raw, inputs, bindings, role):
     try:
         value = decode(raw)
     except json.JSONDecodeError as error:
         raise TurnError("invalid-response-json", line=error.lineno, column=error.colno) from error
     except UnicodeDecodeError as error:
         raise TurnError("invalid-response-encoding", byte_offset=error.start) from error
-    if not isinstance(value, dict) or set(value) != {"items"} or not isinstance(value["items"], list):
+    collection_type = dict if role == "reviewer" else list
+    if not isinstance(value, dict) or set(value) != {"items"} or not isinstance(value["items"], collection_type):
         raise TurnError("invalid-batch-shape")
     safe_strings(value)
+    if role == "reviewer":
+        return reviewer_results(value["items"], bindings)
     rows = {}
-    review = role == "reviewer"
-    fields = {"run_id", "snapshot_hash", "result"} if review else {"member_ref", "result"}
-    identifier = "run_id" if review else "member_ref"
     for index, row in enumerate(value["items"]):
-        if not isinstance(row, dict) or set(row) != fields or not isinstance(row["result"], dict):
+        if not isinstance(row, dict) or set(row) != {"member_ref", "result"} or not isinstance(row["result"], dict):
             raise TurnError("invalid-member-shape", field=f"items[{index}]")
-        reference = row[identifier]
-        known = inputs if review else bindings
-        if not isinstance(reference, str) or reference not in known:
-            raise TurnError("invalid-member-binding", field=f"items[{index}].{identifier}", rule="unknown member")
-        key = reference if review else bindings[reference]["run_id"]
+        reference = row["member_ref"]
+        if not isinstance(reference, str) or reference not in bindings:
+            raise TurnError("invalid-member-binding", field=f"items[{index}].member_ref", rule="unknown member")
+        key = bindings[reference]["run_id"]
         if key in rows:
-            raise TurnError("invalid-member-binding", run_id=key, field=f"items[{index}].{identifier}", rule="duplicate member")
-        if review and row["snapshot_hash"] != inputs[key]["snapshot_hash"]:
-            raise TurnError("invalid-member-binding", run_id=key, field=f"items[{index}].snapshot_hash",
-                            rule="expected dispatched snapshot")
-        rows[key] = row
+            raise TurnError("invalid-member-binding", run_id=key, field=f"items[{index}].member_ref", rule="duplicate member")
+        rows[key] = row["result"]
     if rows.keys() != inputs.keys():
         raise TurnError("incomplete-member-coverage")
     return rows
 
 
-def accept_member(store, role, data, row, thread):
-    run_id, result = data["run_id"], row["result"]
+def accept_member(store, role, data, result, thread):
+    run_id = data["run_id"]
     if role == "reviewer":
         result, locations = materialize_review_judgment(result, data)
         store.save_phase(run_id, role, locations)
@@ -179,18 +196,28 @@ def run_phase(store, root, batch_id, role, members, progress):
             inputs[run_id] = handoff(store, root, member, role)
         detail = {"stage": "dispatch"}
         items, bindings = dispatch_members(inputs, role, attempt)
-        shape = {"result": "object matching contract"}
-        if role == "reviewer":
-            shape.update(run_id="copy from item", snapshot_hash="copy from item")
-        else:
-            shape["member_ref"] = "copy exactly from the corresponding item"
         contract = build_child_contract(role)
-        if bindings:
-            facts.update(member_bindings=bindings, output_schema=contract["output_schema"])
-        packet = {"version": "batch-exec/v1" if role == "reviewer" else "batch-exec/v2",
-                  "role": role, "attempt": attempt, "contract": contract, "response_shape": {"items": [shape]},
-                  "instructions": "Return all assigned items exactly once. For review, evidence must be a verbatim substring; statement explains its impact. For proposer use only the source edit fields. Each assessment must justify its recommendation.",
-                  "items": items}
+        packet_instructions = (
+            "Return all assigned items exactly once. For review, evidence must be a verbatim substring; "
+            "statement explains its impact. For proposer use only the source edit fields. "
+            "Each assessment must justify its recommendation."
+        )
+        if role == "reviewer":
+            version = "batch-exec/v3"
+            shape = {ref: "required: complete result matching contract" for ref in bindings}
+            packet_instructions += (
+                " In the output items object, fill every displayed key exactly once, including a complete result "
+                "with empty findings for an artifact with no findings. Each key belongs to its corresponding input artifact."
+            )
+            model_instructions = codex_exec.REVIEWER_INSTRUCTIONS
+        else:
+            version = "batch-exec/v2"
+            shape = [{"member_ref": "copy exactly from the corresponding item", "result": "object matching contract"}]
+            model_instructions = codex_exec.INSTRUCTIONS
+        facts.update(member_bindings=bindings, output_schema=contract["output_schema"],
+                     packet_version=version, instructions_sha256=digest(model_instructions.encode()))
+        packet = {"version": version, "role": role, "attempt": attempt, "contract": contract,
+                  "response_shape": {"items": shape}, "instructions": packet_instructions, "items": items}
         if Path(tempfile.gettempdir()).resolve().is_relative_to(root):
             raise TurnError("temporary-directory-inside-target")
         executable = shutil.which("codex")
@@ -200,7 +227,7 @@ def run_phase(store, root, batch_id, role, members, progress):
         facts.update(prompt_sha256=digest(prompt), prompt_bytes=len(prompt), model=codex_exec.MODEL)
         store.phase_event(batch_id, "phase-dispatch", facts, now())
         progress(role)
-        final = codex_exec.execute(prompt)
+        final = codex_exec.execute(prompt, instructions=model_instructions)
         facts["output_sha256"] = digest(final.output)
         if not isinstance(final.thread, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", final.thread):
             raise TurnError("invalid-thread-id")
@@ -213,7 +240,7 @@ def run_phase(store, root, batch_id, role, members, progress):
         except ReusedThread as error:
             raise TurnError("thread-reused") from error
         detail = {"stage": "response-envelope"}
-        rows = validate_rows(final.output, inputs, role, bindings)
+        rows = validate_rows(final.output, inputs, bindings, role)
         with store.phase_transaction():
             detail = {"stage": "snapshot-check"}
             stale = [item["child_run_id"] for item in members if not snapshot_current(store, root, item)]
@@ -224,7 +251,7 @@ def run_phase(store, root, batch_id, role, members, progress):
                 detail = {"stage": "accept-member", "run_id": run_id}
                 if stage(store, run_id) != role:
                     raise TurnError("phase-state-changed")
-                if role != "reviewer" and store.get_run(run_id)["revision"] != data["run_revision"]:
+                if store.get_run(run_id)["revision"] != data["run_revision"]:
                     raise TurnError("dispatch-revision-changed")
                 accept_member(store, role, data, rows[run_id], final.thread)
             detail = {"stage": "phase-commit"}

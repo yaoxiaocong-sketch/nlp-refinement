@@ -28,6 +28,7 @@ from nlp_refinement.review_adapter import (
     SEVERITIES,
 )
 from nlp_refinement.state_store import (
+    ALLOWED_GATES_BY_SEVERITY,
     CATEGORY_EVIDENCE_PLANES,
     FINAL_STATES,
     FINDING_CLAIM_STATUSES,
@@ -130,15 +131,22 @@ def build_child_contract(role: str) -> dict[str, Any]:
                 "findings": {
                     "nonempty_string_fields": sorted(JUDGMENT_FINDING_FIELDS),
                     "enum_fields": deepcopy(_REVIEW_FINDING_ENUM_FIELDS),
+                    "allowed_gates_by_severity": {k: list(v) for k, v in ALLOWED_GATES_BY_SEVERITY.items()},
                     "allowed_evidence_by_category": {k: list(v) for k, v in CATEGORY_EVIDENCE_PLANES.items()},
                 },
             },
             "semantic_requirements": [
+                "Trace the reported decision to the actor responsible in the supplied text. When a document delegates a check, its silence about the implementation alone does not establish that the check is missing or bypassed.",
+                "For an omission, identify a reachable situation, the action the reader must take, and the missing information that prevents it. Report an explicit conflicting or unsafe instruction when supported by the text.",
+                "For repeated or differently worded instructions, state which permitted action, required output, or decision changes. Omit a finding when the wording preserves behavior and has no supported adverse consequence.",
                 "Choose a category and an evidence_plane allowed for that category.",
                 "E1-inferred requires claim_status inferred. E2-direct requires direct-static "
                 "with static or hybrid evidence, or observed-runtime with runtime or hybrid evidence. "
                 "E3-corroborated requires claim_status corroborated and hybrid evidence.",
-                "P0 requires effective_gate blocking and direct or corroborated evidence.",
+                "Select effective_gate from allowed_gates_by_severity for the chosen origin_severity. "
+                "This is the review disposition. A blocked action in the artifact does not by itself require "
+                "a blocking review disposition.",
+                "P0 requires direct or corroborated evidence.",
                 "The root assigns each finding fingerprint. Omit it from your response.",
             ],
             "prohibitions": _CHILD_PROHIBITIONS + [
@@ -182,7 +190,7 @@ def build_child_contract(role: str) -> dict[str, Any]:
     else:
         raise WorkflowStateError("unsupported child role")
     canonical = {
-        "contract_version": "tui-child-contract/v9" if role == "reviewer" else "tui-child-contract/v8",
+        "contract_version": "tui-child-contract/v12" if role == "reviewer" else "tui-child-contract/v8",
         "output_mode": "exactly-one-json-object",
         **body,
     }

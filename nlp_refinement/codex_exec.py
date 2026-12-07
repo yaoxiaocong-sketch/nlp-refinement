@@ -59,6 +59,14 @@ Independent assessment must explain whether this draft resolves the finding and 
 it removes any valid requirement. Do not apply or test a change."""
 
 
+REVIEWER_INSTRUCTIONS = INSTRUCTIONS + "\n" + (
+    "Before judging, trace each required action back to its prerequisites. For each input, check who "
+    "produces it, where the actor obtains it, and what happens if it is unavailable. Check whether "
+    "the object validated earlier is the same object used later. Report only consequential gaps "
+    "supported by the supplied text."
+)
+
+
 def _context_limit(event):
     if not isinstance(event, dict) or event.get("type") != "turn.failed":
         return False
@@ -70,20 +78,20 @@ def _context_limit(event):
                                        "Start a new thread or clear earlier history before retrying.")
 
 
-def execute(prompt):
+def execute(prompt, *, instructions=INSTRUCTIONS):
     exe = shutil.which("codex")
     if not exe:
         raise TurnError("codex-unavailable")
     with tempfile.TemporaryDirectory(prefix="nl-review-turn-") as tmp:
-        instructions = Path(tmp, "instructions.txt")
-        instructions.write_text(INSTRUCTIONS, encoding="utf-8")
+        instructions_file = Path(tmp, "instructions.txt")
+        instructions_file.write_text(instructions, encoding="utf-8")
         output = Path(tmp, "result")
         command = [os.path.realpath(exe), "--no-daemon", "exec", "--ignore-user-config",
                    "--ephemeral", "--skip-git-repo-check", "-C", tmp, "-s", "read-only", "-m", MODEL]
         for setting in ('model_reasoning_effort="low"', 'project_doc_max_bytes=0',
                         'skills.include_instructions=false', 'skills.bundled.enabled=false',
                         'agents.enabled=false', 'web_search="disabled"', 'mcp_servers={}',
-                        'model_instructions_file=' + json.dumps(str(instructions))):
+                        'model_instructions_file=' + json.dumps(str(instructions_file))):
             command.extend(["-c", setting])
         for feature in ("shell_tool", "unified_exec", "apps", "plugins", "memories",
                         "hooks", "computer_use", "multi_agent_v2"):

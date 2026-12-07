@@ -34,9 +34,6 @@ SUPPORTED_KEYWORDS = {
     "maximum",
     "minItems",
 }
-EVIDENCE_CONFIDENCE = {"E1-inferred", "E2-direct", "E3-corroborated"}
-IMPACT_SCOPES = {"single-artifact", "cross-artifact", "core-workflow", "durable-state", "security-boundary"}
-CLAIM_STATUSES = {"inferred", "direct-static", "observed-runtime", "corroborated"}
 
 
 def load_json(path: Path) -> Any:
@@ -107,37 +104,14 @@ def validate_finding_classification(finding: dict[str, Any], path: str) -> list[
 
 
 def validate_finding_assessment(finding: dict[str, Any], path: str) -> list[str]:
-    severity = finding.get("origin_severity")
-    gate = finding.get("effective_gate")
-    plane = finding.get("evidence_plane")
-    confidence = finding.get("evidence_confidence")
-    scope = finding.get("impact_scope")
-    claim_status = finding.get("claim_status")
-    if confidence not in EVIDENCE_CONFIDENCE:
-        return [f"{path}: evidence_confidence is invalid"]
-    if scope not in IMPACT_SCOPES:
-        return [f"{path}: impact_scope is invalid"]
-    if claim_status not in CLAIM_STATUSES:
-        return [f"{path}: claim_status is invalid"]
-    if confidence == "E1-inferred" and claim_status != "inferred":
-        return [f"{path}: E1-inferred requires inferred claim_status"]
-    if confidence == "E2-direct":
-        if claim_status == "direct-static" and plane not in {"static", "hybrid"}:
-            return [f"{path}: direct-static requires static or hybrid evidence"]
-        if claim_status == "observed-runtime" and plane not in {"runtime", "hybrid"}:
-            return [f"{path}: observed-runtime requires runtime or hybrid evidence"]
-        if claim_status not in {"direct-static", "observed-runtime"}:
-            return [f"{path}: E2-direct requires a direct claim_status"]
-    if confidence == "E3-corroborated" and (claim_status != "corroborated" or plane != "hybrid"):
-        return [f"{path}: E3-corroborated requires corroborated claim_status and hybrid evidence"]
-    if severity == "P0" and (gate != "blocking" or confidence == "E1-inferred"):
-        return [f"{path}: P0 requires blocking gate and direct or corroborated evidence"]
-    if severity == "P1" and gate == "recordable-risk":
-        return [f"{path}: P1 cannot use recordable-risk gate"]
-    if severity == "P2" and gate == "blocking":
-        return [f"{path}: P2 cannot use blocking gate"]
-    if severity == "P3" and gate != "recordable-risk":
-        return [f"{path}: P3 requires recordable-risk gate"]
+    try:
+        state_store.validate_finding_assessment(
+            finding.get("origin_severity"), finding.get("effective_gate"),
+            finding.get("evidence_plane"), finding.get("evidence_confidence"),
+            finding.get("impact_scope"), finding.get("claim_status"),
+        )
+    except state_store.FindingRuleError as error:
+        return [f"{path}: {error}"]
     return []
 
 

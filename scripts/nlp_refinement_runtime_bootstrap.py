@@ -235,6 +235,18 @@ def _controller_identity_is_compatible(identity: Mapping[str, Any], *, executabl
     )
 
 
+def runtime_paths() -> dict[str, Path]:
+    """Select the controller on inherited PATH and its maintenance CLI by absolute path."""
+    selected = shutil.which("nlp-refinement-controller")
+    if selected is None:
+        return {}
+    try:
+        controller = Path(selected).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return {}
+    return {"nlp-refinement-controller": controller, "nlp-refinement": controller.parent / "nlp-refinement"}
+
+
 def _user_scripts_dir() -> Path:
     return Path(sysconfig.get_path("scripts", scheme=sysconfig.get_preferred_scheme("user")))
 
@@ -357,19 +369,23 @@ def run(
             "missing_commands": missing_scripts,
             "next_action": "pip completed, but the expected user-site commands are absent. Inspect the Python user-site installation before retrying.",
         }
-    mismatched = [
-        command
-        for command in release_commands
-        if shutil.which(command) is None or Path(str(shutil.which(command))).resolve() != (expected_dir / command).resolve()
-    ]
+    paths = runtime_paths()
+    mismatched = []
+    for name in release_commands:
+        try:
+            matches_install = name in paths and paths[name].resolve(strict=True) == (expected_dir / name).resolve(strict=True)
+        except (OSError, RuntimeError):
+            matches_install = False
+        if not matches_install:
+            mismatched.append(name)
     if mismatched:
         return {
             **_blocked("CLI_PATH_MISMATCH", completed=["release-manifest-verified", "wheel-verified", "pip-installed"]),
             "mismatched_commands": mismatched,
-            "next_action": "The verified user-site CLI is not the command currently selected by PATH. Update PATH or start a new terminal/session, then verify again.",
+            "next_action": "Select the installed controller on PATH and verify its sibling protocol CLI.",
         }
-    cli_path = expected_dir / "nlp-refinement"
-    controller_path = expected_dir / "nlp-refinement-controller"
+    controller_path = paths["nlp-refinement-controller"]
+    cli_path = paths["nlp-refinement"]
     try:
         identity = read_runtime_identity(cli_path)
         controller_identity = read_runtime_identity(controller_path)

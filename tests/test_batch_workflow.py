@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from nlp_refinement import codex_exec, controller_cli
+from nlp_refinement import batch_workflow, codex_exec, controller_cli
 from nlp_refinement.state_store import StateStore
 
 
@@ -105,6 +105,29 @@ class BatchTests(unittest.TestCase):
             code = controller_cli.main(["--state-root", str(self.state), *args])
         self.assertEqual(code, expected, out.getvalue())
         return json.loads(out.getvalue().splitlines()[-1])
+
+    def test_empty_project_stops_without_a_batch_or_reports(self):
+        self.root = self.root / "empty"
+        self.root.mkdir()
+        self.assertEqual(self.cli("status")["batches"], [])
+        for restricted_only in (False, True):
+            with self.subTest(restricted_only=restricted_only):
+                if restricted_only:
+                    (self.root / "AGENTS.md").write_bytes(b"\xff")
+                start = self.cli("start", "--output", "tui-final")
+                self.assertEqual(start["disposition"], "NO_AUTO_ARTIFACTS")
+                restrictions = [(r["relative_path"], r["restriction_type"])
+                                for r in start["inventory"]["restricted"]]
+                self.assertEqual(restrictions, [("AGENTS.md", "not_utf8")] if restricted_only else [])
+                status = self.cli("status")
+                self.assertEqual(status["batches"], [])
+                resume = self.cli("resume", "--output", "tui-final")
+                self.assertEqual(resume["disposition"], "NO_RESUMABLE_BATCH")
+                for response in (start, status, resume):
+                    self.assertNotIn("batch_id", response)
+                    self.assertNotIn("reports", response)
+                self.assertFalse((self.state / "reports").exists())
+                self.assertEqual(self.calls, [])
 
     def test_batch_roles_and_reports(self):
         original = {p: p.read_bytes() for p in self.root.rglob("*.md")}
@@ -365,6 +388,124 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(self.cli(command, expected=2)["diagnostic"], "invalid-member-binding")
         self.assertNotEqual(*rejected)
         self.assertNotIn("proposal-assessor", [role for role, _ in self.calls])
+
+    def test_preflight_uses_full_wire_chars_at_boundary(self):
+        self.root = self.root / "first"
+        (self.root / "AGENTS.md").write_text('核验😀 "x"\n')
+        packets = []
+        original = self.turn
+
+        def capture(prompt, **kwargs):
+            packets.append(prompt)
+            return original(prompt, **kwargs)
+        self.turn = capture
+        self.cli("start")
+        size = len(packets[0].decode())
+        self.assertGreater(len(packets[0]), size)
+        for delta in (0, -1):
+            with self.subTest(delta=delta), tempfile.TemporaryDirectory() as state:
+                self.state = Path(state)
+                packets.clear()
+                with patch.object(codex_exec, "INPUT_CHAR_LIMIT", size + delta):
+                    r = self.cli("start", expected=0 if delta == 0 else 2)
+                if delta == 0:
+                    self.assertEqual(r["workflow_status"], "COMPLETE")
+                    self.assertEqual(len(packets[0].decode()), size)
+                else:
+                    self.assertEqual(packets, [])
+                    self.assertEqual(r["diagnostic"], "model-input-too-large")
+                    d = r["diagnostic_detail"]
+                    self.assertEqual((d["prompt_chars"], d["max_chars"]), (size, size - 1))
+                    self.assertEqual((d["stage"], d["relative_path"]), ("input-preflight", "AGENTS.md"))
+                    self.assertEqual(d["next_action"], "revise-artifact-then-resume-and-start")
+                    self.assertEqual(self.cli("status")["batches"][0]["diagnostic_detail"], d)
+
+    def test_each_role_splits_before_dispatch_at_its_own_packet_size(self):
+        for index in range(3):
+            path = self.root / str(index) / "AGENTS.md"
+            path.parent.mkdir()
+            path.write_text('Check "准入😀".\n')
+        self.cli("start")
+        baseline = self.cli("status")["batches"][0]
+        events = StateStore(self.state / "state.db").list_batch_events(baseline["batch_id"])
+        original = batch_workflow.run_phase
+        for e in (e["payload"] for e in events if e["event_type"] == "phase-dispatch"):
+            role = e["role"]
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as state:
+                self.state = Path(state)
+                self.calls.clear()
+                def limited(store, root, batch, current, members, progress, *, char_limit):
+                    cap = e["prompt_chars"] - 1 if current == role else char_limit
+                    return original(store, root, batch, current, members, progress, char_limit=cap)
+                with patch.object(batch_workflow, "run_phase", side_effect=limited):
+                    done = self.cli("start")
+                self.assertEqual(done["workflow_status"], "COMPLETE")
+                roles = [r for r, n in self.calls]
+                self.assertEqual(roles, sorted(roles, key=batch_workflow.ROLES.index))
+                self.assertEqual([n for r, n in self.calls if r == role], [len(e["members"]) - 1, 1])
+                events = StateStore(self.state / "state.db").list_batch_events(done["batch_id"])
+                accepted = [v["payload"] for v in events if v["event_type"] == "phase-accepted"
+                            and v["payload"]["role"] == role]
+                self.assertTrue(all(v["prompt_chars"] <= v["input_char_limit"] for v in accepted))
+                ids = [m for v in accepted for m in v["members"]]
+                self.assertEqual(len(set(ids)), len(e["members"]))
+
+    def test_lower_host_character_limit_is_reused_on_resume(self):
+        def reject(role, rows):
+            raise codex_exec.TurnError("model-input-too-large", max_chars=4800)
+        self.before_return = reject
+        failed = self.cli("start", expected=2)
+        self.assertEqual(failed["diagnostic_detail"]["next_action"], "resume-with-smaller-groups")
+        self.before_return = lambda role, rows: None
+        resumed = self.cli("resume", failed["batch_id"])
+        self.assertEqual(resumed["workflow_status"], "COMPLETE")
+        events = StateStore(self.state / "state.db").list_batch_events(failed["batch_id"])
+        for e in events:
+            if e["event_type"] == "phase-accepted":
+                self.assertLessEqual(e["payload"]["prompt_chars"], 4800)
+                self.assertEqual(e["payload"]["input_char_limit"], 4800)
+
+    def test_preflight_split_resume_after_pending_file_disappears(self):
+        def interrupt(role, rows):
+            if role == "reviewer" and len(self.calls) == 2:
+                raise codex_exec.TurnError("codex-launch-or-timeout")
+        self.before_return = interrupt
+        with patch.object(codex_exec, "INPUT_CHAR_LIMIT", 4950):
+            failed = self.cli("start", expected=2)
+            self.assertEqual(self.calls, [("reviewer", 2), ("reviewer", 1)])
+            missing, = [m for m in failed["artifact_summaries"] if not m["review"]["artifact_id"]]
+            (self.root / missing["relative_path"]).unlink()
+            resumed = self.cli("resume", failed["batch_id"])
+        self.assertEqual(resumed["workflow_status"], "PARTIAL")
+        self.assertEqual([r for r, n in self.calls].count("reviewer"), 2)
+        self.assertEqual([m["relative_path"] for m in resumed["artifact_summaries"]
+                          if m["disposition"] == "BLOCKED"], [missing["relative_path"]])
+        self.assertEqual(self.calls[-2:], [("proposer", 1), ("proposal-assessor", 1)])
+
+    def test_reports_after_rejection_and_export_error(self):
+        self.assertEqual(self.cli("status")["batches"], [])
+        def reject(role, rows):
+            raise codex_exec.TurnError("codex-unavailable")
+        self.before_return = reject
+        failed = self.cli("start", expected=2)
+        view = self.cli("status")["batches"][0]
+        self.assertEqual(view["batch_id"], failed["batch_id"])
+        self.assertEqual(view["diagnostic"], "codex-unavailable")
+        ledger = StateStore(self.state / "state.db")
+        ledger.phase_event(view["batch_id"], "phase-rejected",
+                           {"role": "reviewer", "diagnostic": "codex-unavailable"}, batch_workflow.now())
+        Path(view["reports"]["review"]["path"]).unlink()
+        old = self.cli("status")["batches"][0]
+        self.assertEqual(old["batch_id"], failed["batch_id"])
+        self.assertEqual(old["diagnostic_detail"], {})
+        self.assertNotIn("review", old["reports"])
+        exported = self.cli("reports", view["batch_id"])
+        self.assertEqual(set(exported["reports"]), {"review", "proposal", "assessment"})
+        with patch("nlp_refinement.reports.os.replace", side_effect=OSError("export failed")):
+            failure = self.cli("reports", view["batch_id"], expected=2)
+        self.assertEqual(failure["disposition"], "export failed")
+        self.assertNotIn("reports", failure)
+        self.assertEqual(self.cli("status")["batches"][0]["diagnostic"], "codex-unavailable")
 
     def test_context_limit_resumes_in_smaller_groups_only_for_failed_role(self):
         for failed_role in ("reviewer", "proposer", "proposal-assessor"):

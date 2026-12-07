@@ -83,32 +83,26 @@ def handoff(store, root, item, role):
     return data
 
 
-def dispatch_members(inputs, role, attempt):
-    items, bindings = [], {}
-    for run_id, data in inputs.items():
-        binding = {"run_id": run_id, "run_revision": data["run_revision"], "snapshot_hash": data["snapshot_hash"]}
-        if role == "reviewer":
-            binding["artifact_relative_path"] = data["artifact_relative_path"]
-        else:
-            binding["review_artifact_id"] = data["review_artifact_id"]
-        if role == "proposal-assessor":
-            binding["draft_sha256"] = data["draft_sha256"]
-        ref = digest(canonical([attempt, role, binding]).encode())[:16]
-        if ref in bindings:
-            raise TurnError("member-reference-collision")
-        bindings[ref] = binding
-        item = {"member_ref": ref, "artifact_relative_path": data["artifact_relative_path"],
-                "artifact_model_view": data["artifact_model_view"]}
-        if role == "reviewer":
-            item["review_schema"] = data["review_schema"]
-        else:
-            item["validated_findings"] = [
-                {k: v for k, v in finding.items() if k != "evidence_refs"} for finding in data["validated_findings"]
-            ]
-        if role == "proposal-assessor":
-            item["proposal_draft"] = data["proposal_draft"]
-        items.append(item)
-    return items, bindings
+def dispatch_member(run_id, data, role, attempt):
+    binding = {"run_id": run_id, "run_revision": data["run_revision"], "snapshot_hash": data["snapshot_hash"]}
+    if role == "reviewer":
+        binding["artifact_relative_path"] = data["artifact_relative_path"]
+    else:
+        binding["review_artifact_id"] = data["review_artifact_id"]
+    if role == "proposal-assessor":
+        binding["draft_sha256"] = data["draft_sha256"]
+    ref = digest(canonical([attempt, role, binding]).encode())[:16]
+    item = {"member_ref": ref, "artifact_relative_path": data["artifact_relative_path"],
+            "artifact_model_view": data["artifact_model_view"]}
+    if role == "reviewer":
+        item["review_schema"] = data["review_schema"]
+    else:
+        item["validated_findings"] = [
+            {k: v for k, v in finding.items() if k != "evidence_refs"} for finding in data["validated_findings"]
+        ]
+    if role == "proposal-assessor":
+        item["proposal_draft"] = data["proposal_draft"]
+    return ref, item, binding
 
 
 def reviewer_results(slots, bindings):
@@ -182,49 +176,89 @@ def accept_member(store, role, data, result, thread):
         store.save_phase(run_id, role, {"assessment": result, "reasons": reasons})
 
 
-def run_phase(store, root, batch_id, role, members, progress):
+def empty_packet(role, attempt):
+    contract = build_child_contract(role)
+    packet_instructions = (
+        "Return all assigned items exactly once. For review, evidence must be a verbatim substring; "
+        "statement explains its impact. For proposer use only the source edit fields. "
+        "Each assessment must justify its recommendation."
+    )
+    if role == "reviewer":
+        version = "batch-exec/v3"
+        shape = {}
+        packet_instructions += (
+            " In the output items object, fill every displayed key exactly once, including a complete result "
+            "with empty findings for an artifact with no findings. Each key belongs to its corresponding input artifact."
+        )
+        model_instructions = codex_exec.REVIEWER_INSTRUCTIONS
+    else:
+        version = "batch-exec/v2"
+        shape = [{"member_ref": "copy exactly from the corresponding item", "result": "object matching contract"}]
+        model_instructions = codex_exec.INSTRUCTIONS
+    packet = {"version": version, "role": role, "attempt": attempt, "contract": contract,
+              "response_shape": {"items": shape}, "instructions": packet_instructions, "items": []}
+    return packet, model_instructions
+
+
+def run_phase(store, root, batch_id, role, members, progress, *, char_limit=None):
     attempt = secrets.token_hex(12)
-    facts = {"role": role, "attempt": attempt, "members": [m["child_run_id"] for m in members]}
+    facts = {"role": role, "attempt": attempt, "members": []}
     if role == "reviewer":
         facts.update(review_schema=REVIEW_JUDGMENT_SCHEMA, fingerprint_scheme=FINGERPRINT_SCHEME)
     detail = {"stage": "handoff"}
     try:
-        inputs = {}
+        if char_limit is None:
+            char_limit = codex_exec.INPUT_CHAR_LIMIT
+        packet, model_instructions = empty_packet(role, attempt)
+        inputs, bindings = {}, {}
+        # Compact JSON grows by the serialized entry and a comma after the first.
+        # Reviewer entries also add one key to the required output shape.
+        chars = len(canonical(packet))
+        consumed = 0
+        selected = []
         for member in members:
             run_id = member["child_run_id"]
             detail["run_id"] = run_id
-            inputs[run_id] = handoff(store, root, member, role)
+            if stage(store, run_id) != role or not snapshot_current(store, root, member):
+                consumed += 1
+                continue
+            data = handoff(store, root, member, role)
+            ref, item, binding = dispatch_member(run_id, data, role, attempt)
+            extra = len(canonical(item)) + bool(inputs)
+            if role == "reviewer":
+                slot = {ref: "required: complete result matching contract"}
+                extra += len(canonical(slot)) - 2 + bool(inputs)
+            if inputs and chars + extra > char_limit:
+                break
+            if ref in bindings:
+                raise TurnError("member-reference-collision")
+            selected.append(member)
+            consumed += 1
+            chars += extra
+            inputs[run_id], bindings[ref] = data, binding
+            packet["items"].append(item)
+            if role == "reviewer":
+                packet["response_shape"]["items"].update(slot)
+            if chars >= char_limit:
+                break
+        if not selected:
+            return consumed
+        members = selected
+        detail = {"stage": "input-preflight"}
+        facts.update(members=list(inputs), member_bindings=bindings, output_schema=packet["contract"]["output_schema"],
+                     packet_version=packet["version"], instructions_sha256=digest(model_instructions.encode()))
+        wire = canonical(packet)
+        prompt = wire.encode()
+        facts.update(prompt_sha256=digest(prompt), prompt_bytes=len(prompt), prompt_chars=len(wire),
+                     input_char_limit=char_limit, model=codex_exec.MODEL)
+        if len(wire) > char_limit:
+            raise TurnError("model-input-too-large", max_chars=char_limit)
         detail = {"stage": "dispatch"}
-        items, bindings = dispatch_members(inputs, role, attempt)
-        contract = build_child_contract(role)
-        packet_instructions = (
-            "Return all assigned items exactly once. For review, evidence must be a verbatim substring; "
-            "statement explains its impact. For proposer use only the source edit fields. "
-            "Each assessment must justify its recommendation."
-        )
-        if role == "reviewer":
-            version = "batch-exec/v3"
-            shape = {ref: "required: complete result matching contract" for ref in bindings}
-            packet_instructions += (
-                " In the output items object, fill every displayed key exactly once, including a complete result "
-                "with empty findings for an artifact with no findings. Each key belongs to its corresponding input artifact."
-            )
-            model_instructions = codex_exec.REVIEWER_INSTRUCTIONS
-        else:
-            version = "batch-exec/v2"
-            shape = [{"member_ref": "copy exactly from the corresponding item", "result": "object matching contract"}]
-            model_instructions = codex_exec.INSTRUCTIONS
-        facts.update(member_bindings=bindings, output_schema=contract["output_schema"],
-                     packet_version=version, instructions_sha256=digest(model_instructions.encode()))
-        packet = {"version": version, "role": role, "attempt": attempt, "contract": contract,
-                  "response_shape": {"items": shape}, "instructions": packet_instructions, "items": items}
         if Path(tempfile.gettempdir()).resolve().is_relative_to(root):
             raise TurnError("temporary-directory-inside-target")
         executable = shutil.which("codex")
         if executable and Path(executable).resolve().is_relative_to(root):
             raise TurnError("codex-executable-inside-target")
-        prompt = canonical(packet).encode()
-        facts.update(prompt_sha256=digest(prompt), prompt_bytes=len(prompt), model=codex_exec.MODEL)
         store.phase_event(batch_id, "phase-dispatch", facts, now())
         progress(role)
         final = codex_exec.execute(prompt, instructions=model_instructions)
@@ -246,7 +280,7 @@ def run_phase(store, root, batch_id, role, members, progress):
             stale = [item["child_run_id"] for item in members if not snapshot_current(store, root, item)]
             if stale:
                 store.phase_event(batch_id, "phase-superseded", dict(facts, stale=stale), now())
-                return
+                return 0
             for run_id, data in inputs.items():
                 detail = {"stage": "accept-member", "run_id": run_id}
                 if stage(store, run_id) != role:
@@ -256,16 +290,20 @@ def run_phase(store, root, batch_id, role, members, progress):
                 accept_member(store, role, data, rows[run_id], final.thread)
             detail = {"stage": "phase-commit"}
             store.phase_event(batch_id, "phase-accepted", facts, now())
+        return consumed
     except (StateStoreError, sqlite3.Error) as error:
         store.phase_event(batch_id, "phase-rejected", dict(facts, diagnostic="ledger-rejected", diagnostic_detail=detail), now())
         raise TurnError("ledger-rejected") from error
     except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError) as error:
         code = str(error) if isinstance(error, TurnError) else getattr(error, "diagnostic_code", None) or "invalid-" + role + "-output"
         detail.update(getattr(error, "detail", {}))
-        if code == "model-context-limit":
-            detail.update(prompt_bytes=facts["prompt_bytes"], member_count=len(members))
+        if code in {"model-context-limit", "model-input-too-large"}:
+            detail.update(role=role, prompt_bytes=facts["prompt_bytes"], prompt_chars=facts["prompt_chars"],
+                          member_count=len(members))
             if len(members) > 1:
-                detail.update(next_action="resume-with-smaller-groups", resume_member_limit=len(members) // 2)
+                detail["next_action"] = "resume-with-smaller-groups"
+                if code == "model-context-limit":
+                    detail["resume_member_limit"] = len(members) // 2
             else:
                 detail.update(next_action="revise-artifact-then-resume-and-start", run_id=members[0]["child_run_id"])
         store.phase_event(batch_id, "phase-rejected", dict(facts, diagnostic=code, diagnostic_detail=detail), now())
@@ -277,6 +315,7 @@ def run_batch(store, root: Path, batch_id, progress):
     members = [item for item in batch["items"] if item["member_status"] == "ACTIVE"]
     inflight = {}
     group_limits = {}
+    char_limit = codex_exec.INPUT_CHAR_LIMIT
     for event in store.list_batch_events(batch_id):
         facts = event["payload"]
         if event["event_type"] == "phase-rejected" and facts.get("diagnostic") == "model-context-limit":
@@ -284,6 +323,8 @@ def run_batch(store, root: Path, batch_id, progress):
             limit = facts["diagnostic_detail"].get("resume_member_limit", 1)
             role = facts["role"]
             group_limits[role] = min(group_limits.get(role, limit), limit)
+        if event["event_type"] == "phase-rejected" and facts.get("diagnostic") == "model-input-too-large":
+            char_limit = min(char_limit, facts["diagnostic_detail"]["max_chars"])
         if event["event_type"] == "phase-dispatch":
             inflight[facts["attempt"]] = facts
         elif event["event_type"] == "phase-final":
@@ -298,9 +339,8 @@ def run_batch(store, root: Path, batch_id, progress):
         for start in range(0, len(pending), limit):
             group = pending[start:start + limit]
             while group:
-                group = [m for m in group if stage(store, m["child_run_id"]) == role and snapshot_current(store, root, m)]
-                if group:
-                    run_phase(store, root, batch_id, role, group, progress)
+                consumed = run_phase(store, root, batch_id, role, group, progress, char_limit=char_limit)
+                group = group[consumed:]
     runs = [{"relative_path": m["relative_path"], "run_id": m["child_run_id"],
              "disposition": stage(store, m["child_run_id"])} for m in members]
     partial = any(r["disposition"] in {"BLOCKED", "SNAPSHOT_STALE", "STALE"} for r in runs)

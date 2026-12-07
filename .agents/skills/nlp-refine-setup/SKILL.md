@@ -12,14 +12,17 @@ the Codex app-server or inspect a target artifact.
 ## Required consent boundary
 
 Run only the packaged `scripts/nlp_refinement_runtime_setup.py` from the
-absolute Plugin root provided by the host. It reads the Plugin-owned
-`runtime-bootstrap-config.json`, checks the `nlp-refinement` command on `PATH` with its
-`--version` interface, then requires `nlp-refinement runtime-identity` to
-match the release-pinned TUI-native interface and subcommand set. It accepts no
-model-supplied URL or cache path.
+absolute Plugin root provided by the host. The wrapper reads the Plugin-owned
+`runtime-bootstrap-config.json` and resolves `nlp-refinement-controller` on the PATH inherited from the TUI
+(run the wrapper with `login=false`). It takes the resolved controller file’s
+parent directory and appends `nlp-refinement` to locate the maintenance CLI. For each program
+it checks `--version` and `runtime-identity` against the pinned version,
+executable path, required commands and that program's own interface.
 
-If it returns `ALREADY_INSTALLED`, report setup complete. Do not download,
-install, upgrade, uninstall, or change `PATH`.
+During preview, `ALREADY_INSTALLED` means the selected commands passed the required checks. Tell the user that this runtime needs no installation.
+A missing, mismatched or incompatible command sends the preview through the
+pinned bootstrap to prepare a plan. If preparation fails, report its error.
+The preview does not install anything.
 
 If it returns `PLAN_READY`, present the **plan only**. The plan
 must state the fixed CLI version, package name, release-manifest URL, manifest
@@ -46,10 +49,9 @@ SHA-256 checks.
 The bootstrap result is authoritative for this setup attempt:
 
 - `PLAN_READY`: show the plan and wait for confirmation.
-- `ALREADY_INSTALLED`: report that the required PATH command and the
-  release-pinned TUI-native interface match the Plugin version; do not install
-  anything.
-- `INSTALLED`: ask the user to start a fresh Codex session, then use
+- `ALREADY_INSTALLED`: report that the controller and its sibling passed their pinned
+  version and interface checks and setup can finish.
+- `INSTALLED`: report the confirmed installation completed and ask the user to start a fresh Codex session, then use
   `$nlp-review-propose` normally.
 - `BLOCKED`: show only its code, completed stages, and next action. Do not
   retry automatically or uninstall a possibly pre-existing CLI.

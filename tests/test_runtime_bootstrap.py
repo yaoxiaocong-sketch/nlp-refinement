@@ -393,6 +393,28 @@ class RuntimeBootstrapTests(unittest.TestCase):
         self.assertEqual(result["code"], "RELEASE_URL_NOT_HTTPS")
         self.assertFalse(called)
 
+    def test_installed_pair_uses_sibling_even_if_path_selects_another_protocol_cli(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = self.write_plugin_manifest(root)
+            scripts = self.write_script_dir(root)
+            other = root / "other-cli"
+            other.touch()
+            release_bytes = json.dumps(self.release).encode()
+            with patch.object(self.module.shutil, "which", side_effect=lambda name: str(
+                scripts / name if name == "nlp-refinement-controller" else other
+            )), patch.object(self, "compatible_identity", wraps=self.compatible_identity) as identity:
+                result = self.apply_confirmed_plan(
+                    release_manifest_url="https://publisher.example.invalid/releases/0.9.0.json",
+                    release_manifest_sha256=hashlib.sha256(release_bytes).hexdigest(),
+                    plugin_manifest=manifest, script_dir=scripts,
+                    download=lambda url, limit: release_bytes if url.endswith(".json") else self.wheel_bytes,
+                    run_command=lambda command: None, read_runtime_identity=identity,
+                )
+            self.assertEqual(result["status"], "INSTALLED")
+            self.assertCountEqual([c.args[0] for c in identity.call_args_list],
+                                  [scripts.resolve() / name for name in self.release["commands"]])
+
     def test_apply_rejects_a_stale_command_found_earlier_on_path(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

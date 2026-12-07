@@ -7,7 +7,6 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from urllib.parse import urlparse
@@ -78,10 +77,7 @@ def _load_configuration(plugin_root: Path) -> tuple[Path, str, str] | None:
     return manifest, str(release["url"]), str(release["sha256"])
 
 
-def _command_version(command: str) -> str | None:
-    executable = shutil.which(command)
-    if executable is None:
-        return None
+def _command_version(executable: Path) -> str | None:
     try:
         result = subprocess.run(
             [executable, "--version"],
@@ -96,37 +92,38 @@ def _command_version(command: str) -> str | None:
     return value if result.returncode == 0 and value else None
 
 
+def _runtime_matches() -> bool:
+    paths = bootstrap.runtime_paths()
+    if not paths:
+        return False
+    controller = paths["nlp-refinement-controller"]
+    cli = paths["nlp-refinement"]
+    try:
+        return (
+            _command_version(controller) == CLI_VERSION
+            and bootstrap._controller_identity_is_compatible(
+                bootstrap._read_runtime_identity(controller), executable=controller, version=CLI_VERSION
+            )
+            and _command_version(cli) == CLI_VERSION
+            and bootstrap._identity_is_compatible(
+                bootstrap._read_runtime_identity(cli), executable=cli, version=CLI_VERSION
+            )
+        )
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
 def run(*, plugin_root: Path, apply: bool, confirmed_plan_sha256: str | None = None) -> dict[str, object]:
     configuration = _load_configuration(plugin_root)
     if configuration is None:
         return _blocked("BOOTSTRAP_ROOT_OR_RELEASE_UNAVAILABLE")
     manifest, release_manifest_url, release_manifest_sha256 = configuration
-    commands = tuple(bootstrap.REQUIRED_COMMANDS)
-    observed_versions = {command: _command_version(command) for command in commands}
-    executable = shutil.which("nlp-refinement")
-    controller_executable = shutil.which("nlp-refinement-controller")
-    identity_matches = False
-    if executable is not None and controller_executable is not None:
-        try:
-            identity = bootstrap._read_runtime_identity(Path(executable))
-            controller_identity = bootstrap._read_runtime_identity(Path(controller_executable))
-            identity_matches = bootstrap._identity_is_compatible(
-                identity,
-                executable=Path(executable),
-                version=CLI_VERSION,
-            ) and bootstrap._controller_identity_is_compatible(
-                controller_identity,
-                executable=Path(controller_executable),
-                version=CLI_VERSION,
-            )
-        except Exception:
-            identity_matches = False
-    if all(version == CLI_VERSION for version in observed_versions.values()) and identity_matches:
+    if _runtime_matches():
         return {
             "status": "ALREADY_INSTALLED",
             "cli_version": CLI_VERSION,
             "plugin_version": CLI_VERSION,
-            "commands": list(commands),
+            "commands": list(bootstrap.REQUIRED_COMMANDS),
             "interface_versions": [bootstrap.TUI_NATIVE_INTERFACE, bootstrap.CONTROLLER_INTERFACE],
             "completed_stages": ["commands-visible", "runtime-interface-verified"],
         }

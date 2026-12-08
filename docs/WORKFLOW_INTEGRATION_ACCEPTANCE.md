@@ -16,7 +16,7 @@
 
 | 编号 | 处置与行为 | 当前依据（原项目内） | 集成验收 |
 | --- | --- | --- | --- |
-| A1 | 保留正式 Skill 名称、当前工作目录和操作语义。裸调用读状态；显式开始、继续、查看进度、维护各有入口。 | [.agents/skills/nlp-review-propose/SKILL.md](../.agents/skills/nlp-review-propose/SKILL.md)、`git show 31ae2fb:tests/test_tui_launcher_contract.py` | 新状态目录裸调用不创建批次、不调用模型。分别在两个项目执行 start/status/resume，查询和恢复只命中各自批次。 |
+| A1 | 单独调用正式 Skill 显示四项操作，明确指定操作可直接进入。 | [.agents/skills/nlp-review-propose/SKILL.md](../.agents/skills/nlp-review-propose/SKILL.md) | 未选择操作前只显示菜单。分别在两个项目执行 start/status/resume，查询和恢复只命中各自批次；查询按批次创建日期标示历史结果或进度。 |
 | A2 | 保留版本化 NL 产物策略与确定性排序。已知 Codex 路径和合法项目声明可纳入；普通文档、排除目录和不安全路径按原规则处理。 | [artifact_inventory.py](../nlp_refinement/artifact_inventory.py)、[策略测试](../tests/test_nl_artifact_policy.py) | 固定目录树覆盖 AGENTS、Skill、插件清单、声明扩展、普通 README、重复规则和符号链接；比较路径、分类、原因和 inventory hash。 |
 | A3 | 保留默认对全部 AUTO 建批。退役候选 Skill 的编号、范围和二次确认。 | [controller_cli.py](../nlp_refinement/controller_cli.py) 的 _create_batch、[CLI 测试](../tests/test_refine_command.py) | 同一次开始纳入全部 AUTO，数量与路径逐一相符；零 AUTO 返回原因且零模型调用。改变 AUTO 内容使原清单失效；仅改变排除项或受限项保持 AUTO hash。 |
 | A4 | 保留受限文件提示与维护能力。已识别资产超过 1,000,000 字节或非严格 UTF-8 时，记录路径、原因、维护事件，不送入模型。 | [清单测试](../tests/test_artifact_inventory.py)、[协议 CLI](../nlp_refinement/refine.py) 的 policy-observe / capability-review | 混合批次测试恰好达上限、超 1 字节和非法编码。检查模型实收数据、TUI 提示、维护状态及 acknowledge 后的记录；纯 scan 不建账。 |

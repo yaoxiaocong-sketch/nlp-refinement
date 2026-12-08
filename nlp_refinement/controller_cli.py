@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import date
 import json
 from pathlib import Path
 import secrets
@@ -311,7 +312,16 @@ def main(argv: list[str] | None = None) -> int:
             batches = store.list_batches_for_project(project_key(identity))
             if args.batch_id:
                 batches = [b for b in batches if b["batch_id"] == args.batch_id]
-            _output({"command": "status", "batches": [batch_view(store, b) for b in batches],
+            views = []
+            for batch in batches:
+                view = batch_view(store, batch)
+                created = date.fromtimestamp(batch["created_at"]).isoformat()
+                if view["workflow_status"] == "COMPLETE":
+                    heading = f"正在查看历史批次 · 创建于 {created} · 本次未启动审查"
+                else:
+                    heading = f"正在查看批次进度 · 创建于 {created} · 本次查询未启动或恢复审查"
+                views.append({**view, "status_heading": heading})
+            _output({"command": "status", "batches": views,
                      "no_target_write_attestation": True})
             return 0
         with exclusive(state):

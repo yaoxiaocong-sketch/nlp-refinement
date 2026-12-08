@@ -8,7 +8,7 @@ nlp-refinement-controller status
 nlp-refinement-controller resume
 ```
 
-The same commands back the Codex Plugin Skill `$nlp-review-propose`. Bare invocation reads status. Start reviews all AUTO assets from nl-artifact-policy/v1. Recognized assets over 1,000,000 bytes or outside strict UTF-8 are reported separately. The maintainer can inspect restricted-file occurrences with `nlp-refinement capability-review status`.
+The same commands back the Codex Plugin Skill `$nlp-review-propose`. Invoking the Skill alone shows four actions: start a review, view progress or results, resume a review, or view restricted-file records. An explicit action runs directly. Status shows the batch creation date and recorded results. Start reviews all AUTO assets from nl-artifact-policy/v1. Recognized assets over 1,000,000 bytes or outside strict UTF-8 are reported separately. The maintainer can inspect grouped restriction events across projects in the local ledger with `nlp-refinement capability-review status`.
 
 One batch role reviews the snapshot-bound items. The next role receives validated findings and proposes precise edits. An independent assessor sees the committed draft, original evidence and snapshot. The foreground CLI runs a fresh Codex exec context for each phase. The root checks the response, current files and ledger before advancing. Execution permissions come from the invoking environment.
 
@@ -33,7 +33,7 @@ codex plugin marketplace add https://github.com/yaoxiaocong-sketch/nlp-refinemen
 codex plugin add nlp-refinement-cli@nlp-refinement
 ```
 
-In a new Codex session, use `$nlp-refine-setup` to preview and confirm the pinned CLI installation. For a terminal-only installation, install `nlp-refinement-cli==0.17.0` from PyPI. Verify that `nlp-refinement-controller runtime-identity` reports version `0.17.0`, the intended executable and interface `nlp-refinement-batch-codex-exec/v1`.
+In a new Codex session, use `$nlp-refine-setup` to preview and confirm the pinned CLI installation. For a terminal-only installation, install `nlp-refinement-cli==0.17.1` from PyPI. Verify that `nlp-refinement-controller runtime-identity` reports version `0.17.1`, the intended executable and interface `nlp-refinement-batch-codex-exec/v1`.
 
 ```sh
 python3 -m unittest discover -s tests -v

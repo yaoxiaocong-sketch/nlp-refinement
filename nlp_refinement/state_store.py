@@ -483,7 +483,7 @@ class StateStore:
         with self._connection() as connection:
             rows = connection.execute(
                 """
-                SELECT b.batch_id, b.project_key, b.inventory_hash, b.selected_count,
+                SELECT b.batch_id, b.project_key, b.inventory_hash, b.selected_count, b.created_at,
                     i.relative_path, i.snapshot_hash, i.child_run_id, i.member_status, i.purged_at,
                     r.state, r.outcome
                 FROM batches b
@@ -523,6 +523,7 @@ class StateStore:
             by_state[state] = by_state.get(state, 0) + 1
         return {
             "batch_id": rows[0]["batch_id"],
+            "created_at": rows[0]["created_at"],
             "project_key": rows[0]["project_key"],
             "inventory_hash": rows[0]["inventory_hash"],
             "status": "PARTIALLY_PURGED" if purged_count else self._derived_batch_status(active_items),

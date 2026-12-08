@@ -1,4 +1,5 @@
 from contextlib import chdir, redirect_stdout
+from datetime import datetime
 import io
 import json
 from pathlib import Path
@@ -164,6 +165,29 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(result["workflow_status"], "COMPLETE")
         self.assertEqual(self.calls, [("reviewer", 3), ("proposer", 2), ("proposal-assessor", 2)])
         self.assertEqual(artifact.read_bytes(), source.encode("utf-8"))
+
+    def test_status_headings_use_each_creation_date_after_target_changes(self):
+        def start_on(day, expected):
+            created_at = int(datetime(2026, 12, day, 12).timestamp())
+            with patch.object(controller_cli, "now_epoch", return_value=created_at):
+                return self.cli("start", expected=expected)
+
+        complete = start_on(3, 0)
+        def reject(role, rows):
+            raise codex_exec.TurnError("codex-unavailable")
+        self.before_return = reject
+        partial = start_on(8, 2)
+        self.assertNotIn("status_heading", complete)
+        self.assertNotIn("status_heading", partial)
+        (self.root / "first" / "AGENTS.md").unlink()
+        calls = list(self.calls)
+        views = {b["batch_id"]: b for b in self.cli("status")["batches"]}
+        self.assertEqual(views[complete["batch_id"]]["status_heading"],
+                         "正在查看历史批次 · 创建于 2026-12-03 · 本次未启动审查")
+        self.assertEqual(views[partial["batch_id"]]["status_heading"],
+                         "正在查看批次进度 · 创建于 2026-12-08 · 本次查询未启动或恢复审查")
+        self.assertEqual(views[complete["batch_id"]]["artifact_summaries"], complete["artifact_summaries"])
+        self.assertEqual(self.calls, calls)
 
     def test_reviewer_receipt_binds_raw_response_and_root_scheme(self):
         outputs = []

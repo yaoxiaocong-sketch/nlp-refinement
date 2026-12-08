@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date
+from datetime import datetime
 import json
 from pathlib import Path
 import secrets
@@ -13,7 +13,7 @@ from typing import Any
 
 from nlp_refinement.batch_workflow import run_batch
 from nlp_refinement.codex_exec import TurnError
-from nlp_refinement.reports import reports
+from nlp_refinement.reports import report_roles, reports
 from nlp_refinement.artifact_inventory import scan_artifact_inventory
 from nlp_refinement.controller_lock import ControllerAlreadyRunning, exclusive
 from nlp_refinement.refine import default_state_root, now_epoch, project_identity, project_key
@@ -138,15 +138,6 @@ def _create_batch(store: StateStore, root: Path) -> dict[str, Any]:
     return {"disposition": "BATCH_CREATED", "batch": batch, "restricted": inventory["restricted"]}
 
 
-def _resumable_batch(store: StateStore, root: Path) -> dict[str, Any] | None:
-    batch_ids = find_resumable_batches(store, root)
-    if len(batch_ids) == 1:
-        return store.get_batch(batch_ids[0])
-    if len(batch_ids) > 1:
-        raise ControllerInputError("MULTIPLE_RESUMABLE_BATCHES")
-    return None
-
-
 def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]:
     run_id = str(item["child_run_id"])
     run = store.get_run(run_id)
@@ -241,12 +232,12 @@ def _batch_summaries(store: StateStore, batch: dict[str, Any]) -> list[dict[str,
     ]
 
 
-def batch_view(store, batch, *, write=False):
+def batch_view(store, batch_id, *, write=False, listing_only=False):
     with store.phase_transaction(read_only=not write):
-        return _batch_view(store, store.get_batch(batch["batch_id"]), write)
+        return _batch_view(store, store.get_batch(batch_id), write, listing_only)
 
 
-def _batch_view(store, batch, write):
+def _batch_view(store, batch, write, listing_only):
     summaries = _batch_summaries(store, batch)
     dispositions = {item["disposition"] for item in summaries}
     events = store.list_batch_events(batch["batch_id"])
@@ -256,7 +247,12 @@ def _batch_view(store, batch, write):
         status = "PARTIAL"
     elif dispositions & {"NEEDS_REVIEW", "NEEDS_PROPOSAL"}:
         status = "RUNNING"
-    links = reports(store.database_path.parent, batch["batch_id"], summaries, write=write)
+    row = {"batch_id": batch["batch_id"], "workflow_status": status,
+           "created_local": datetime.fromtimestamp(batch["created_at"]).isoformat(" ", timespec="minutes")}
+    if listing_only:
+        return row
+    roles = report_roles(summaries)
+    links = reports(store.database_path.parent, batch["batch_id"], summaries, roles, write=write)
     for summary in summaries:
         del summary["records"]
     rejection = {}
@@ -267,8 +263,13 @@ def _batch_view(store, batch, write):
         rejection = {"diagnostic": receipt["diagnostic"], "diagnostic_detail": dict(detail)}
         if member:
             rejection["diagnostic_detail"]["relative_path"] = member["relative_path"]
-    return {**rejection, "batch_id": batch["batch_id"], "status": batch["status"], "workflow_status": status,
-            "artifact_summaries": summaries, "reports": links, "last_event": last}
+    counts = {
+        "reviewed_files": sum(s["review"]["artifact_id"] is not None for s in summaries),
+        "findings": sum(s["review"]["finding_count"] for s in summaries),
+        "proposals": sum(s["proposal"]["proposal_count"] for s in summaries),
+    }
+    return {**rejection, **row, "status": batch["status"], "review_counts": counts,
+            "artifact_summaries": summaries, "report_roles": roles, "reports": links, "last_event": last}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -314,8 +315,8 @@ def main(argv: list[str] | None = None) -> int:
                 batches = [b for b in batches if b["batch_id"] == args.batch_id]
             views = []
             for batch in batches:
-                view = batch_view(store, batch)
-                created = date.fromtimestamp(batch["created_at"]).isoformat()
+                view = batch_view(store, batch["batch_id"])
+                created = view["created_local"].split()[0]
                 if view["workflow_status"] == "COMPLETE":
                     heading = f"正在查看历史批次 · 创建于 {created} · 本次未启动审查"
                 else:
@@ -330,28 +331,33 @@ def main(argv: list[str] | None = None) -> int:
                 batch = store.get_batch(args.batch_id)
                 if batch["project_key"] != project_key(identity):
                     raise ControllerInputError("PROJECT_MISMATCH")
-                _output(batch_view(store, batch, write=True))
+                _output(batch_view(store, args.batch_id, write=True))
                 return 0
             store.initialize()
-            if args.command == "resume" and args.batch_id:
-                candidates = find_resumable_batches(store, root)
-                batch = store.get_batch(args.batch_id) if args.batch_id in candidates else None
-            else:
-                batch = _resumable_batch(store, root)
+            candidates = find_resumable_batches(store, root)
             restricted = []
             if args.command == "start":
-                if batch:
+                if len(candidates) > 1:
+                    raise ControllerInputError("MULTIPLE_RESUMABLE_BATCHES")
+                if candidates:
                     raise ControllerInputError("RESUME_REQUIRED")
                 prepared = _create_batch(store, root)
                 if prepared["disposition"] != "BATCH_CREATED":
                     _output(prepared)
                     return 0
-                batch = prepared["batch"]
+                batch_id = prepared["batch"]["batch_id"]
                 restricted = prepared["restricted"]
-            elif not batch:
-                _output({"command": "resume", "disposition": "NO_RESUMABLE_BATCH"})
-                return 0
-            batch_id = batch["batch_id"]
+            else:
+                if args.batch_id:
+                    candidates = [b for b in candidates if b == args.batch_id]
+                if not candidates:
+                    _output({"command": "resume", "disposition": "NO_RESUMABLE_BATCH"})
+                    return 0
+                if len(candidates) > 1:
+                    rows = [batch_view(store, candidate, listing_only=True) for candidate in candidates]
+                    _output({"command": "resume", "disposition": "MULTIPLE_RESUMABLE_BATCHES", "batches": rows})
+                    return 0
+                batch_id = candidates[0]
             def progress(role):
                 if args.output == "jsonl":
                     _progress(event="phase-dispatch", batch_id=batch_id, role=role)
@@ -361,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
             except TurnError as error:
                 result = {"controller_status": "PARTIAL", "diagnostic": str(error)}
                 code = 2
-            _output({"command": args.command, **result, **batch_view(store, store.get_batch(batch_id), write=True),
+            _output({"command": args.command, **result, **batch_view(store, batch_id, write=True),
                      "restricted": restricted, "output_mode": args.output, "no_target_write_attestation": True})
             return code
     except (ValueError, KeyError, ControllerAlreadyRunning, StateStoreError, OSError, sqlite3.Error) as error:

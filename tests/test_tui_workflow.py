@@ -118,10 +118,13 @@ class TuiWorkflowTests(unittest.TestCase):
         self.assertTrue({"finding_id", "exact_old_text", "replacement_text", "additional_target_invariants"} <= fields)
         self.assertFalse(fields & {"target_reference", "causal_evidence_refs", "unified_diff", "authorization_basis"})
         assessor = build_child_contract("proposal-assessor")
-        self.assertEqual(assessor["output_schema"], "assessment-judgment/v1")
+        self.assertEqual(assessor["output_schema"], "assessment-judgment/v3")
         self.assertEqual(set(assessor["top_level_fields"]), {"schema_version", "assessments"})
-        self.assertEqual(set(assessor["collection_item_fields"]["assessments"]),
-                         {"finding_id", "reason", "recommendation", "scores"})
+        self.assertEqual(set(assessor["common_assessment_fields"]), {"finding_id", "scores", "premise_status"})
+        self.assertEqual(assessor["additional_required_fields_by_premise"], {
+            "supported": ["reason", "recommendation"], "unresolved": ["fact_to_verify"],
+            "contradicted": ["contradicting_evidence"],
+        })
         reviewer = build_child_contract("reviewer")
         self.assertEqual(reviewer["contract_version"], "tui-child-contract/v12")
         guidance = " ".join(reviewer["semantic_requirements"])

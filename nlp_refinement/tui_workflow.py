@@ -74,13 +74,13 @@ _ASSESSMENT_ITEM_FIELDS = {
     "runtime_effectiveness",
 }
 PROPOSAL_INTENT = "proposal-intent/v1"
-ASSESSMENT_JUDGMENT = "assessment-judgment/v1"
+ASSESSMENT_JUDGMENT = "assessment-judgment/v3"
 _INTENT_FIELDS = {"schema_version", "summary", "no_target_write_attestation", "proposals"}
 _INTENT_ITEM_FIELDS = (_DRAFT_PROPOSAL_FIELDS - {
     "target_reference", "causal_evidence_refs", "authorization_basis", "target_invariants",
 }) | {"additional_target_invariants"}
 _JUDGMENT_FIELDS = {"schema_version", "assessments"}
-_JUDGMENT_ITEM_FIELDS = {"finding_id", "scores", "recommendation", "reason"}
+_JUDGMENT_COMMON_FIELDS = {"premise_status", "finding_id", "scores"}
 _REVIEW_FIELDS = REQUIRED_RESULT
 _REVIEW_TOP_LEVEL_LITERAL_FIELDS = {"schema_version": REVIEW_JUDGMENT_SCHEMA, "phase_name": "review"}
 _REVIEW_FINDING_ENUM_FIELDS = {
@@ -99,7 +99,13 @@ _DRAFT_STRING_FIELDS = frozenset(
 )
 _DRAFT_NONEMPTY_STRING_ARRAY_FIELDS = frozenset({"causal_evidence_refs", "target_invariants"})
 _DRAFT_LITERAL_FIELDS = {"authorization_basis": "review-only-human-application"}
-_ASSESSMENT_RECOMMENDATIONS = ["recommend", "needs-user-decision", "not-recommended"]
+_ASSESSMENT_RECOMMENDATIONS = ("recommend", "needs-user-decision", "not-recommended")
+# (model evidence field, root disposition); supported drafts need an independent verdict.
+_PREMISE_RULES = {
+    "supported": ("reason", None),
+    "unresolved": ("fact_to_verify", "needs-user-decision"),
+    "contradicted": ("contradicting_evidence", "not-recommended"),
+}
 _EDIT_INTENT_REQUIREMENTS = {
     "exact_old_text_must_match_once": True,
     "replacement_text_may_be_empty": True,
@@ -176,13 +182,30 @@ def build_child_contract(role: str) -> dict[str, Any]:
             "output_schema": ASSESSMENT_JUDGMENT,
             "top_level_fields": sorted(_JUDGMENT_FIELDS),
             "top_level_literal_fields": {"schema_version": ASSESSMENT_JUDGMENT},
-            "collection_item_fields": {"assessments": sorted(_JUDGMENT_ITEM_FIELDS)},
-            "recommendations": list(_ASSESSMENT_RECOMMENDATIONS),
+            "common_assessment_fields": sorted(_JUDGMENT_COMMON_FIELDS),
+            "additional_required_fields_by_premise": {
+                premise: [field, "recommendation"] if decision is None else [field]
+                for premise, (field, decision) in _PREMISE_RULES.items()
+            },
+            "supported_recommendation_choices": list(_ASSESSMENT_RECOMMENDATIONS),
             "recommend_minimums": {"total": RECOMMEND_MIN_TOTAL, **RECOMMEND_MIN_SCORES},
             "score_limits": dict(SCORE_LIMITS),
             "semantic_requirements": [
-                "Return one assessment per draft finding_id, with all eight integer scores and a specific reason in Chinese.",
-                "Choose the recommendation independently. A high score never requires a recommendation.",
+                "Return one assessment per draft finding_id, with all eight integer scores and the fields for its premise_status.",
+                "First assess whether the supplied evidence supports the triggering condition and consequence claimed by the finding. "
+                "A validated finding ID binds the draft to a record; it does not establish an external system's behavior.",
+                "Classify the original finding's exact claim using premise_status before judging the edit. "
+                "A conditional instruction specifies what follows if its condition holds; for a claim about an actual "
+                "workflow consequence, identify evidence that the condition is reachable. For a claimed textual "
+                "conflict, the incompatible requirements themselves can support the premise. "
+                "A different defensible criticism or a useful safeguard cannot establish the recorded finding. "
+                "For unresolved, return fact_to_verify: one concrete question in Chinese naming the missing fact. "
+                "For contradicted, return contradicting_evidence: identify the supplied evidence and what it rules out. "
+                "In both branches stop there: omit reason and recommendation. Root determines the disposition. "
+                "For supported, return recommendation and reason: explain what the edit improves and what it preserves or removes.",
+                "Direct textual evidence can establish a defect without a runtime test. "
+                "Distinguish uncertainty about the original defect from untested effectiveness of the proposed change.",
+                "When the premise is supported, choose the recommendation independently. A high score never requires a recommendation.",
                 "Use recommend only when all recommend_minimums are satisfied.",
             ],
             "prohibitions": _CHILD_PROHIBITIONS + ["do not revise the draft or assert runtime effectiveness"],
@@ -190,7 +213,8 @@ def build_child_contract(role: str) -> dict[str, Any]:
     else:
         raise WorkflowStateError("unsupported child role")
     canonical = {
-        "contract_version": "tui-child-contract/v12" if role == "reviewer" else "tui-child-contract/v8",
+        "contract_version": {"reviewer": "tui-child-contract/v12", "proposer": "tui-child-contract/v8",
+                             "proposal-assessor": "tui-child-contract/v10"}[role],
         "output_mode": "exactly-one-json-object",
         **body,
     }
@@ -581,15 +605,33 @@ def bind_assessment_judgment(result, handoff, assessor_thread):
     assessments = []
     reasons = {}
     for index, item in enumerate(_wire_items(result, ASSESSMENT_JUDGMENT, _JUDGMENT_FIELDS, "assessments")):
-        _wire_fields(item, _JUDGMENT_ITEM_FIELDS, f"result.assessments[{index}]")
+        path = f"result.assessments[{index}]"
+        premise = item.get("premise_status") if isinstance(item, dict) else None
+        if not isinstance(premise, str) or premise not in _PREMISE_RULES:
+            error = WorkflowValidationError("assessment-premise-invalid", "missing or unknown premise status")
+            error.detail = {"field": f"{path}.premise_status"}
+            raise error
+        evidence_field, root_decision = _PREMISE_RULES[premise]
+        fields = _JUDGMENT_COMMON_FIELDS | {evidence_field}
+        # A redundant known enum is audit data only when the root owns the decision.
+        if root_decision is None or "recommendation" in item:
+            fields.add("recommendation")
+        _wire_fields(item, fields, path)
+        if "recommendation" in item and item["recommendation"] not in _ASSESSMENT_RECOMMENDATIONS:
+            error = WorkflowValidationError("assessment-recommendation-invalid", "unknown recommendation")
+            error.detail = {"field": f"{path}.recommendation"}
+            raise error
         key = item["finding_id"]
         if not isinstance(key, str) or key in reasons:
             raise WorkflowValidationError("assessment-finding-reference-invalid", "invalid or duplicate finding ID")
-        if not isinstance(item["reason"], str) or not item["reason"].strip():
-            raise WorkflowValidationError("assessment-reasons-incomplete", "expected independent assessment reason")
-        reasons[key] = item["reason"]
+        if not isinstance(item[evidence_field], str) or not item[evidence_field].strip():
+            error = WorkflowValidationError("assessment-reasons-incomplete", "expected evidence for the premise")
+            error.detail = {"field": f"{path}.{evidence_field}"}
+            raise error
+        reasons[key] = item[evidence_field]
+        recommendation = root_decision if root_decision is not None else item["recommendation"]
         assessments.append(dict(finding_id=key, assessor_id=assessor_thread, scores=item["scores"],
-                                total_score=scorecard_total(item["scores"]), recommendation=item["recommendation"],
+                                total_score=scorecard_total(item["scores"]), recommendation=recommendation,
                                 evidence_refs=[handoff["review_artifact_id"]], runtime_effectiveness="unverified"))
     assessment = dict(schema_version="proposal-assessment/v1", phase_name="proposal-assessment",
                       assessor_id=assessor_thread, draft_sha256=handoff["draft_sha256"],

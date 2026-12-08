@@ -49,9 +49,9 @@ def result_for(role, handoff):
         finding_id = draft["proposals"][0]["finding_id"]
         scores = {"coverage": 20, "causal": 20, "scope": 15, "verification": 15, "regression": 10, "evidence": 10, "alternatives": 5, "clarity": 5}
         return {
-                "schema_version": "assessment-judgment/v1",
+                "schema_version": "assessment-judgment/v3",
                 "assessments": [{
-                    "finding_id": finding_id, "scores": scores,
+                    "finding_id": finding_id, "premise_status": "supported", "scores": scores,
                     "recommendation": "recommend", "reason": "保留核对要求。",
                 }],
         }
@@ -85,7 +85,7 @@ class BatchTests(unittest.TestCase):
             self.assertNotIn("where the actor obtains it", json.dumps(p["contract"]))
         else:
             self.assertIsInstance(p["response_shape"]["items"], list)
-            self.assertEqual(instructions, codex_exec.INSTRUCTIONS)
+            self.assertEqual(instructions, codex_exec.ASSESSOR_INSTRUCTIONS if role == "proposal-assessor" else codex_exec.INSTRUCTIONS)
         rows = []
         for item in p["items"]:
             result = result_for(role, item)
@@ -137,6 +137,7 @@ class BatchTests(unittest.TestCase):
         result = self.cli("start")
         self.assertEqual(self.calls, [("reviewer", 3), ("proposer", 2), ("proposal-assessor", 2)])
         self.assertEqual(result["workflow_status"], "COMPLETE")
+        self.assertEqual(result["review_counts"], {"reviewed_files": 3, "findings": 2, "proposals": 2})
         self.assertEqual(original, {p: p.read_bytes() for p in self.root.rglob("*.md")})
         self.assertEqual(set(result["reports"]), {"review", "proposal", "assessment"})
         path = Path(result["reports"]["assessment"]["path"])
@@ -146,6 +147,23 @@ class BatchTests(unittest.TestCase):
         self.cli("reports", result["batch_id"])
         self.assertTrue(path.is_file())
         self.assertEqual(len(self.calls), 3)
+
+    def test_clean_review_only_exports_review_and_ignores_legacy_report_files(self):
+        for artifact in self.root.rglob("AGENTS.md"):
+            artifact.write_text("clean\n")
+        result = self.cli("start", "--output", "tui-final")
+        batch = result["batch_id"]
+        folder = self.state / "reports"
+        self.assertEqual(result["review_counts"]["findings"], 0)
+        self.assertEqual(result["report_roles"], ["review"])
+        self.assertEqual(set(result["reports"]), {"review"})
+        self.assertEqual([f.name for f in folder.iterdir()], [batch + ".review.md"])
+        # Older versions exported both files even for a clean review.
+        for role in ("proposal", "assessment"):
+            (folder / f"{batch}.{role}.md").write_text("old export")
+        self.assertEqual(set(self.cli("status", batch)["batches"][0]["reports"]), {"review"})
+        self.assertEqual(set(self.cli("reports", batch)["reports"]), {"review"})
+        self.assertEqual(self.calls, [("reviewer", 3)])
 
     def test_batch_assesses_last_line_edit_without_final_lf(self):
         artifact = self.root / "first" / "AGENTS.md"
@@ -186,8 +204,49 @@ class BatchTests(unittest.TestCase):
                          "正在查看历史批次 · 创建于 2026-12-03 · 本次未启动审查")
         self.assertEqual(views[partial["batch_id"]]["status_heading"],
                          "正在查看批次进度 · 创建于 2026-12-08 · 本次查询未启动或恢复审查")
+        self.assertEqual(views[complete["batch_id"]]["created_local"], "2026-12-03 12:00")
+        self.assertEqual(views[partial["batch_id"]]["created_local"], "2026-12-08 12:00")
         self.assertEqual(views[complete["batch_id"]]["artifact_summaries"], complete["artifact_summaries"])
+        selected, = self.cli("status", complete["batch_id"])["batches"]
+        self.assertEqual(selected, views[complete["batch_id"]])
+        finding = next(f for row in selected["artifact_summaries"] for f in row["findings"])
+        self.assertTrue(finding["evidence"] and finding["proposal"] and finding["assessment_reason"])
+        self.assertEqual(self.cli("status", "batch_missing")["batches"], [])
         self.assertEqual(self.calls, calls)
+
+    def test_resume_selection_lists_only_this_projects_pending_batches(self):
+        complete = self.cli("start")["batch_id"]
+        def reject(role, rows):
+            raise codex_exec.TurnError("codex-unavailable")
+        self.before_return = reject
+        partial = self.cli("start", expected=2)["batch_id"]
+        self.before_return = lambda role, rows: None
+        ledger = StateStore(self.state / "state.db")
+        when = datetime(2026, 12, 8, 10, 35)
+        with patch.object(controller_cli, "now_epoch", return_value=int(when.timestamp())):
+            ready = controller_cli._create_batch(ledger, self.root)["batch"]["batch_id"]
+            foreign = controller_cli._create_batch(ledger, self.root / "first")["batch"]["batch_id"]
+        calls = self.calls.copy()
+        receipts = {b: ledger.list_batch_events(b) for b in (ready, partial, foreign, complete)}
+        choice = self.cli("resume", "--output", "tui-final")
+        self.assertEqual(choice["disposition"], "MULTIPLE_RESUMABLE_BATCHES")
+        rows = {row["batch_id"]: row for row in choice["batches"]}
+        self.assertEqual(set(rows), {ready, partial})
+        self.assertEqual(rows[ready], {"batch_id": ready, "workflow_status": "RUNNING",
+                                      "created_local": "2026-12-08 10:35"})
+        self.assertEqual(rows[partial]["workflow_status"], "PARTIAL")
+        for invalid in (foreign, complete):
+            self.assertEqual(self.cli("resume", invalid)["disposition"], "NO_RESUMABLE_BATCH")
+        self.assertEqual(self.calls, calls)
+        for b, events in receipts.items():
+            self.assertEqual(ledger.list_batch_events(b), events)
+        resumed = self.cli("resume", ready)
+        self.assertEqual((resumed["batch_id"], resumed["workflow_status"]), (ready, "COMPLETE"))
+        self.assertEqual(ledger.list_batch_events(partial), receipts[partial])
+        # A repeated selection must not silently resume the remaining batch.
+        self.assertEqual(self.cli("resume", ready)["disposition"], "NO_RESUMABLE_BATCH")
+        self.assertEqual(self.cli("resume")["batch_id"], partial)
+        self.assertEqual(self.cli("resume")["disposition"], "NO_RESUMABLE_BATCH")
 
     def test_reviewer_receipt_binds_raw_response_and_root_scheme(self):
         outputs = []
@@ -230,7 +289,8 @@ class BatchTests(unittest.TestCase):
             if role == "proposal-assessor":
                 for row in rows:
                     item = row["result"]["assessments"][0]
-                    item.update(recommendation="not-recommended", reason=row["member_ref"])
+                    del item["reason"], item["recommendation"]
+                    item.update(premise_status="contradicted", contradicting_evidence=row["member_ref"])
             rows.reverse()
         self.before_return = reorder
         result = self.cli("start")
@@ -256,6 +316,10 @@ class BatchTests(unittest.TestCase):
                     item = stored["assessment"]["assessments"][0]
                     self.assertEqual(item["total_score"], 100)
                     self.assertEqual(item["recommendation"], "not-recommended")
+                    self.assertEqual(event["assessment_decisions_by_run"][run_id][item["finding_id"]], {
+                        "premise_status": "contradicted", "decision_source": "root",
+                        "model_recommendation": None, "final_recommendation": "not-recommended",
+                    })
                     self.assertEqual(stored["reasons"][item["finding_id"]], ref)
                     self.assertEqual(item["assessor_id"], event["thread"])
                     self.assertEqual(binding["draft_sha256"], proposal_draft_hash(draft))
@@ -289,11 +353,59 @@ class BatchTests(unittest.TestCase):
                          ["recommend", "not-recommended"])
         self.assertEqual(reasons["F-001"], "The first edit is wrong.")
 
+    def test_mixed_batch_records_unresolved_fact_even_with_redundant_recommendation(self):
+        question = "实际含有发现的批次是否会缺少 findings 字段？"
+        def assess(role, rows):
+            if role == "proposal-assessor":
+                item = rows[-1]["result"]["assessments"][0]
+                del item["reason"]
+                item.update(premise_status="unresolved", fact_to_verify=question, recommendation="recommend")
+        self.before_return = assess
+        result = self.cli("start")
+        self.assertEqual(result["workflow_status"], "COMPLETE")
+        self.assertEqual(result["review_counts"]["proposals"], 2)
+        history = self.cli("status", result["batch_id"])["batches"][0]
+        self.assertEqual(history["artifact_summaries"], result["artifact_summaries"])
+        findings = [f for member in history["artifact_summaries"] for f in member["findings"]]
+        self.assertCountEqual([f["proposal"]["assessment_recommendation"] for f in findings],
+                              ["recommend", "needs-user-decision"])
+        deferred = next(f for f in findings if f["proposal"]["assessment_recommendation"] == "needs-user-decision")
+        self.assertEqual(deferred["assessment_reason"], question)
+        receipts = result["last_event"]["payload"]["assessment_decisions_by_run"]
+        self.assertIn({"premise_status": "unresolved", "decision_source": "root",
+                       "model_recommendation": "recommend", "final_recommendation": "needs-user-decision"},
+                      [decision for member in receipts.values() for decision in member.values()])
+
+    def test_branch_specific_evidence_scores_and_recommendations_are_validated(self):
+        from nlp_refinement.patch_proposal_adapter import PatchProposalInputError
+        from nlp_refinement.tui_workflow import WorkflowValidationError, bind_assessment_judgment
+        handoff = {"proposal_draft": {"proposals": [{"finding_id": "F-001"}]},
+                   "snapshot_hash": "test", "draft_sha256": "draft", "review_artifact_id": "review"}
+        for premise, fields, error in (
+            ("unresolved", {"fact_to_verify": " "}, "assessment-reasons-incomplete"),
+            ("unresolved", {"fact_to_verify": "哪个字段？", "recommendation": "unknown"},
+             "assessment-recommendation-invalid"),
+            ("contradicted", {"contradicting_evidence": "原文明示完整。", "scores": {}},
+             "assessment-scorecard-fields"),
+            ("supported", {"reason": "明确的文字冲突。"}, "field-set-mismatch"),
+        ):
+            with self.subTest(premise=premise, fields=fields):
+                wire = result_for("proposal-assessor", handoff)
+                item = wire["assessments"][0]
+                del item["reason"], item["recommendation"]
+                item.update(fields, premise_status=premise)
+                with self.assertRaises((WorkflowValidationError, PatchProposalInputError)) as rejected:
+                    bind_assessment_judgment(wire, handoff, "assessor")
+                self.assertEqual(rejected.exception.diagnostic_code, error)
+
     def test_new_roles_reject_forged_metadata_invalid_scores_and_low_recommendations(self):
         cases = [
             ("proposer", "top", "base_snapshot_hash", "invented", "field-set-mismatch"),
             ("proposer", "item", "target_reference", "elsewhere", "field-set-mismatch"),
             ("proposal-assessor", "top", "draft_sha256", "invented", "field-set-mismatch"),
+            ("proposal-assessor", "item", "premise_status", "unresolved", "field-set-mismatch"),
+            ("proposal-assessor", "item", "premise_status", "contradicted", "field-set-mismatch"),
+            ("proposal-assessor", "item", "premise_status", [], "assessment-premise-invalid"),
             ("proposal-assessor", "item", "total_score", 100, "field-set-mismatch"),
             ("proposal-assessor", "score", "causal", True, "assessment-score-out-of-range"),
             ("proposal-assessor", "score", "causal", 11, "assessment-recommendation-below-threshold"),
@@ -509,22 +621,26 @@ class BatchTests(unittest.TestCase):
     def test_reports_after_rejection_and_export_error(self):
         self.assertEqual(self.cli("status")["batches"], [])
         def reject(role, rows):
-            raise codex_exec.TurnError("codex-unavailable")
+            if role == "proposal-assessor":
+                raise codex_exec.TurnError("codex-unavailable")
         self.before_return = reject
         failed = self.cli("start", expected=2)
         view = self.cli("status")["batches"][0]
         self.assertEqual(view["batch_id"], failed["batch_id"])
         self.assertEqual(view["diagnostic"], "codex-unavailable")
+        self.assertEqual(view["report_roles"], ["review", "proposal"])
+        self.assertEqual(set(failed["reports"]), {"review", "proposal"})
+        self.assertFalse((self.state / "reports" / (view["batch_id"] + ".assessment.md")).exists())
         ledger = StateStore(self.state / "state.db")
         ledger.phase_event(view["batch_id"], "phase-rejected",
-                           {"role": "reviewer", "diagnostic": "codex-unavailable"}, batch_workflow.now())
+                           {"role": "proposal-assessor", "diagnostic": "codex-unavailable"}, batch_workflow.now())
         Path(view["reports"]["review"]["path"]).unlink()
         old = self.cli("status")["batches"][0]
         self.assertEqual(old["batch_id"], failed["batch_id"])
         self.assertEqual(old["diagnostic_detail"], {})
         self.assertNotIn("review", old["reports"])
         exported = self.cli("reports", view["batch_id"])
-        self.assertEqual(set(exported["reports"]), {"review", "proposal", "assessment"})
+        self.assertEqual(set(exported["reports"]), {"review", "proposal"})
         with patch("nlp_refinement.reports.os.replace", side_effect=OSError("export failed")):
             failure = self.cli("reports", view["batch_id"], expected=2)
         self.assertEqual(failure["disposition"], "export failed")
@@ -543,6 +659,11 @@ class BatchTests(unittest.TestCase):
 
                 self.before_return = enforce_capacity
                 failed = self.cli("start", expected=2)
+                expected_roles = {"reviewer": [], "proposer": ["review"],
+                                  "proposal-assessor": ["review", "proposal"]}[failed_role]
+                self.assertEqual(failed["report_roles"], expected_roles)
+                self.assertEqual(set(failed["reports"]), set(expected_roles))
+                self.assertEqual(self.cli("reports", failed["batch_id"])["report_roles"], expected_roles)
                 detail = failed["diagnostic_detail"]
                 self.assertEqual(failed["diagnostic"], "model-context-limit")
                 self.assertEqual(failed["workflow_status"], "PARTIAL")
@@ -610,6 +731,10 @@ class BatchTests(unittest.TestCase):
         self.before_return = interrupt
         failed = self.cli("start", expected=2)
         self.assertEqual(failed["workflow_status"], "PARTIAL")
+        self.assertEqual(failed["review_counts"], {"reviewed_files": 3, "findings": 2, "proposals": 0})
+        findings = [f for s in failed["artifact_summaries"] for f in s["findings"]]
+        self.assertTrue(all(f["suggested_edit"] and f["proposal"] is None for f in findings))
+        self.assertEqual(failed["last_event"]["payload"]["role"], "proposal-assessor")
         self.before_return = lambda role, rows: None
         self.assertEqual(self.cli("resume")["workflow_status"], "COMPLETE")
         self.assertEqual(self.calls[-2:], [("proposal-assessor", 2)] * 2)
@@ -740,6 +865,7 @@ class BatchTests(unittest.TestCase):
         result = self.cli("start")
         self.assertEqual(self.calls, [("reviewer", 3)])
         self.assertTrue(all(not s["findings"] for s in result["artifact_summaries"]))
+        self.assertEqual(result["review_counts"], {"reviewed_files": 3, "findings": 0, "proposals": 0})
         ledger = StateStore(self.state / "state.db")
         self.assertTrue(all(ledger.get_run(s["run_id"])["state"] == "AWAITING_HUMAN"
                             for s in result["artifact_summaries"]))

@@ -76,12 +76,18 @@ def render(batch, role, summaries):
     return "\n\n".join(sections) + "\n"
 
 
-def reports(state, batch, summaries, *, write):
+def report_roles(summaries):
+    return [role for role in TITLES if any(item["records"][role] is not None for item in summaries)]
+
+
+def reports(state, batch, summaries, roles, *, write):
     links = {}
+    if not roles:
+        return links
     with directory(state, create=write) as fd:
         if fd is None:
             return links
-        for role in TITLES:
+        for role in roles:
             name = filename(batch, role)
             content = render(batch, role, summaries).encode()
             if write:

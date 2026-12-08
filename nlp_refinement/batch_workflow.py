@@ -166,7 +166,8 @@ def accept_member(store, role, data, result, thread):
         store.save_phase(run_id, role, bind_proposal_intent(result, data, thread))
     else:
         draft = data["proposal_draft"]
-        result, reasons = bind_assessment_judgment(result, data, thread)
+        wire = result
+        result, reasons = bind_assessment_judgment(wire, data, thread)
         ids = {p["finding_id"] for p in draft["proposals"]}
         base = dict(data, open_finding_ids=sorted(ids), required_target_invariant_by_finding={
             f["finding_id"]: f["invariant_id"] for f in data["validated_findings"]
@@ -174,6 +175,15 @@ def accept_member(store, role, data, result, thread):
         proposal = compose_assessed_v6_proposal(draft, result, base)
         ingest_patch_proposal(store, run_id, proposal, data["snapshot_hash"], "caller-attested-redacted", now())
         store.save_phase(run_id, role, {"assessment": result, "reasons": reasons})
+        return {
+            bound["finding_id"]: {
+                "premise_status": item["premise_status"],
+                "model_recommendation": item.get("recommendation"),
+                "final_recommendation": bound["recommendation"],
+                "decision_source": "assessor" if item["premise_status"] == "supported" else "root",
+            }
+            for item, bound in zip(wire["assessments"], result["assessments"], strict=True)
+        }
 
 
 def empty_packet(role, attempt):
@@ -195,6 +205,9 @@ def empty_packet(role, attempt):
         version = "batch-exec/v2"
         shape = [{"member_ref": "copy exactly from the corresponding item", "result": "object matching contract"}]
         model_instructions = codex_exec.INSTRUCTIONS
+        if role == "proposal-assessor":
+            packet_instructions = "Return each assigned item exactly once using the fields for its premise_status."
+            model_instructions = codex_exec.ASSESSOR_INSTRUCTIONS
     packet = {"version": version, "role": role, "attempt": attempt, "contract": contract,
               "response_shape": {"items": shape}, "instructions": packet_instructions, "items": []}
     return packet, model_instructions
@@ -281,13 +294,18 @@ def run_phase(store, root, batch_id, role, members, progress, *, char_limit=None
             if stale:
                 store.phase_event(batch_id, "phase-superseded", dict(facts, stale=stale), now())
                 return 0
+            assessment_decisions = {}
             for run_id, data in inputs.items():
                 detail = {"stage": "accept-member", "run_id": run_id}
                 if stage(store, run_id) != role:
                     raise TurnError("phase-state-changed")
                 if store.get_run(run_id)["revision"] != data["run_revision"]:
                     raise TurnError("dispatch-revision-changed")
-                accept_member(store, role, data, rows[run_id], final.thread)
+                decisions = accept_member(store, role, data, rows[run_id], final.thread)
+                if role == "proposal-assessor":
+                    assessment_decisions[run_id] = decisions
+            if role == "proposal-assessor":
+                facts["assessment_decisions_by_run"] = assessment_decisions
             detail = {"stage": "phase-commit"}
             store.phase_event(batch_id, "phase-accepted", facts, now())
         return consumed

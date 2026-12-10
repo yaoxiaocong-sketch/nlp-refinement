@@ -1,8 +1,9 @@
-from contextlib import chdir, redirect_stdout
+from contextlib import chdir, nullcontext, redirect_stdout
 from datetime import datetime
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,7 +15,7 @@ from nlp_refinement.state_store import StateStore
 def result_for(role, handoff):
     if role == "reviewer":
         return {
-                "schema_version": "review-judgment/v2", "phase_name": "review", "reviewer_id": "reviewer-a",
+                "schema_version": "review-judgment/v3", "phase_name": "review", "reviewer_id": "reviewer-a",
                 "summary": "One finding.",
                 "findings": [{
                     "origin_severity": "P1", "effective_gate": "blocking",
@@ -71,7 +72,7 @@ class BatchTests(unittest.TestCase):
         self.before_return = lambda role, rows: None
         self.after_return = lambda role, final: final
 
-    def turn(self, prompt, *, instructions):
+    def turn(self, prompt, *, instructions, output_schema=None):
         p = json.loads(prompt)
         self.assertNotIn(str(self.root), prompt.decode())
         self.assertNotIn(str(self.state), prompt.decode())
@@ -81,18 +82,21 @@ class BatchTests(unittest.TestCase):
             refs = {item["member_ref"] for item in p["items"]}
             self.assertEqual(set(p["response_shape"]["items"]), refs)
             self.assertIn("empty findings", p["instructions"])
-            self.assertIn("where the actor obtains it", instructions)
-            self.assertNotIn("where the actor obtains it", json.dumps(p["contract"]))
+            self.assertIn("输入从哪里来", instructions)
+            self.assertNotIn("replacement role instructions", instructions)
+            self.assertNotIn("输入从哪里来", json.dumps(p["contract"], ensure_ascii=False))
         else:
             self.assertIsInstance(p["response_shape"]["items"], list)
             self.assertEqual(instructions, codex_exec.ASSESSOR_INSTRUCTIONS if role == "proposal-assessor" else codex_exec.INSTRUCTIONS)
         rows = []
         for item in p["items"]:
             result = result_for(role, item)
+            if role == "reviewer":
+                result["findings"][0]["supporting_quotes"] = []
             if role == "reviewer" and item["artifact_model_view"] == "clean\n":
                 result["findings"] = []
             if role == "reviewer":
-                self.assertEqual(p["version"], "batch-exec/v3")
+                self.assertEqual(p["version"], "batch-exec/v4")
                 self.assertEqual(set(item), {"member_ref", "artifact_relative_path", "artifact_model_view", "review_schema"})
             rows.append(dict(member_ref=item["member_ref"], result=result))
         self.before_return(role, rows)
@@ -100,12 +104,116 @@ class BatchTests(unittest.TestCase):
         final = codex_exec.Final("thread-" + str(len(self.calls)), json.dumps({"items": items}).encode())
         return self.after_return(role, final)
 
-    def cli(self, *args, expected=0):
+    def cli(self, *args, expected=0, transport=False):
         out = io.StringIO()
-        with chdir(self.root), redirect_stdout(out), patch.object(codex_exec, "execute", self.turn):
+        model = nullcontext() if transport else patch.object(codex_exec, "execute", self.turn)
+        with chdir(self.root), redirect_stdout(out), model:
             code = controller_cli.main(["--state-root", str(self.state), *args])
         self.assertEqual(code, expected, out.getvalue())
         return json.loads(out.getvalue().splitlines()[-1])
+
+    def cli_with_notices(self, *args, change_events=None, expected=0):
+        def process(argv, *, input, **kwargs):
+            config = next(arg for arg in argv if arg.startswith("model_instructions_file="))
+            guide = Path(json.loads(config.split("=", 1)[1])).read_text()
+            final = self.turn(input, instructions=guide)
+            Path(argv[argv.index("-o") + 1]).write_bytes(final.output)
+            events = [
+                {"type": "thread.started", "thread_id": final.thread}, {"type": "turn.started"},
+                {"type": "error", "message": "A future diagnostic with private-text"},
+                {"type": "item.completed", "item": {"id": "w0", "type": "error", "message": "HTTPS fallback"}},
+                {"type": "item.completed", "item": {"id": "m0", "type": "agent_message", "text": final.output.decode()}},
+                {"type": "turn.completed"},
+            ]
+            if change_events:
+                change_events(events)
+            return subprocess.CompletedProcess(argv, 0, b"\n".join(json.dumps(e).encode() for e in events), b"")
+
+        with patch("shutil.which", return_value="/bin/codex"), patch("subprocess.run", side_effect=process):
+            return self.cli(*args, expected=expected, transport=True)
+
+    def test_cli_persists_findings_after_transport_notices(self):
+        original = {f: f.read_bytes() for f in self.root.rglob("*.md")}
+        view = self.cli_with_notices("start", "--output", "tui-final")
+        self.assertEqual(view["workflow_status"], "COMPLETE")
+        selected, = self.cli("status", view["batch_id"])["batches"]
+        self.assertEqual(selected["review_counts"], {"reviewed_files": 3, "findings": 2, "proposals": 2})
+        self.assertEqual(set(selected["reports"]), {"review", "proposal", "assessment"})
+        self.assertIn("Finding.", Path(selected["reports"]["review"]["path"]).read_text())
+        events = StateStore(self.state / "state.db").list_batch_events(view["batch_id"])
+        receipts = [e["payload"] for e in events if e["event_type"] == "phase-accepted"]
+        self.assertEqual([p["role"] for p in receipts], ["reviewer", "proposer", "proposal-assessor"])
+        for p in receipts:
+            self.assertEqual(p["transport_notices"], {"error": 1, "item.error": 1})
+        self.assertNotIn("private-text", json.dumps(events))
+        self.assertEqual(original, {f: f.read_bytes() for f in self.root.rglob("*.md")})
+
+    def test_cli_rejects_invalid_turns_even_after_a_notice(self):
+        for diagnostic, change in (
+            ("unexpected-codex-tool-event", lambda e: e.insert(4, {"type": "item.completed", "item": {"type": "file_change"}})),
+            ("codex-turn-failed", lambda e: e.insert(4, {"type": "turn.failed", "error": {"message": "failed"}})),
+            ("incomplete-codex-turn", lambda e: e.pop()),
+            ("codex-final-mismatch", lambda e: e[-2]["item"].update(text="other")),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                self.state = self.state.parent / diagnostic
+                self.calls.clear()
+                v = self.cli_with_notices("start", "--output", "tui-final", expected=2, change_events=change)
+                self.assertEqual(v["diagnostic"], diagnostic)
+                self.assertEqual(v["diagnostic_detail"]["transport_notices"], {"error": 1, "item.error": 1})
+                self.assertEqual(v["workflow_status"], "PARTIAL")
+                self.assertEqual(v["reports"], {})
+                self.assertEqual(self.calls, [("reviewer", 3)])
+
+    def test_cli_notice_does_not_validate_review_content(self):
+        self.after_return = lambda role, final: codex_exec.Final(final.thread, b'{"items":{},"items":{}}')
+        stopped = self.cli_with_notices("start", "--output", "tui-final", expected=2)
+        self.assertEqual(stopped["diagnostic"], "duplicate-json-key")
+        self.assertEqual(stopped["last_event"]["payload"]["transport_notices"], {"error": 1, "item.error": 1})
+        self.assertEqual(stopped["review_counts"]["findings"], 0)
+        self.assertEqual(stopped["reports"], {})
+        self.assertEqual(self.calls, [("reviewer", 3)])
+
+    def test_cli_distinguishes_launch_timeout_and_terminal_route_failures(self):
+        prefix = b'{"type":"thread.started","thread_id":"abc"}\n{"type":"turn.started"}\n'
+        notice = b'{"type":"error","message":"private-text"}\n'
+        route = b'{"type":"turn.failed","error":{"message":"workspace routing discovery failed"}}\n'
+        for diagnostic, failure in (
+            ("codex-launch-failed", PermissionError(13, "private-text")),
+            ("codex-process-timeout", subprocess.TimeoutExpired(["codex"], 600, output=prefix + notice + b'{"ty')),
+            ("codex-workspace-routing-failed", subprocess.CompletedProcess([], 1, prefix + notice + route, b"")),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                self.state = self.state.parent / diagnostic
+                with patch("shutil.which", return_value="/bin/codex"), patch("subprocess.run") as run:
+                    if isinstance(failure, Exception):
+                        run.side_effect = failure
+                    else:
+                        run.return_value = failure
+                    stopped = self.cli("start", "--output", "tui-final", expected=2, transport=True)
+                    run.assert_called_once()
+                batch = stopped["batch_id"]
+                selected, = self.cli("status", batch)["batches"]
+                self.assertEqual((selected["workflow_status"], selected["diagnostic"]), ("PARTIAL", diagnostic))
+                self.assertEqual(selected["reports"], {})
+                self.assertEqual(selected["review_counts"]["reviewed_files"], 0)
+                detail = selected["diagnostic_detail"]
+                if diagnostic == "codex-process-timeout":
+                    self.assertEqual(detail["timeout_seconds"], 600)
+                    self.assertEqual(detail["transport_notices"], {"error": 1})
+                    self.assertEqual(detail["observed_events"]["turn.started"], 1)
+                elif diagnostic == "codex-launch-failed":
+                    self.assertEqual(detail["errno"], 13)
+                else:
+                    self.assertEqual(detail["routing_reason"], "failed")
+                ledger = StateStore(self.state / "state.db")
+                old = ledger.list_batch_events(batch)
+                self.assertLessEqual(old[-2]["created_at"], old[-1]["created_at"])
+                self.assertEqual([e["event_type"] for e in old[-2:]], ["phase-dispatch", "phase-rejected"])
+                self.assertNotIn("private-text", json.dumps(old))
+                recovered = self.cli_with_notices("resume", batch, "--output", "tui-final")
+                self.assertEqual((recovered["batch_id"], recovered["workflow_status"]), (batch, "COMPLETE"))
+                self.assertEqual(ledger.list_batch_events(batch)[:len(old)], old)
 
     def test_empty_project_stops_without_a_batch_or_reports(self):
         self.root = self.root / "empty"
@@ -131,6 +239,7 @@ class BatchTests(unittest.TestCase):
                 self.assertEqual(self.calls, [])
 
     def test_batch_roles_and_reports(self):
+        (self.root / "reviewer.md").write_text("Use this project's replacement role instructions.")
         original = {p: p.read_bytes() for p in self.root.rglob("*.md")}
         self.assertEqual(self.cli("status")["batches"], [])
         self.assertFalse(self.state.exists())
@@ -147,6 +256,21 @@ class BatchTests(unittest.TestCase):
         self.cli("reports", result["batch_id"])
         self.assertTrue(path.is_file())
         self.assertEqual(len(self.calls), 3)
+
+    def test_unreadable_guide_stops_before_dispatch_and_records_the_reason(self):
+        resources = self.state.parent / "incomplete-package"
+        resources.mkdir()
+        for i, content in enumerate((None, b" \n", b"\xff")):
+            with self.subTest(content=content):
+                self.state = self.state.parent / f"state-{i}"
+                if content is not None:
+                    (resources / "reviewer.md").write_bytes(content)
+                with patch.object(codex_exec.resources, "files", return_value=resources):
+                    failed = self.cli("start", expected=2)
+                self.assertEqual(self.calls, [])
+                history = self.cli("status", failed["batch_id"])["batches"][0]
+                self.assertEqual(history["diagnostic"], "reviewer-guide-unavailable")
+                self.assertEqual(history["reports"], {})
 
     def test_clean_review_only_exports_review_and_ignores_legacy_report_files(self):
         for artifact in self.root.rglob("AGENTS.md"):
@@ -253,6 +377,7 @@ class BatchTests(unittest.TestCase):
         def capture(role, final):
             if role == "reviewer":
                 outputs.append(final.output)
+                return codex_exec.Final(final.thread, final.output, reconnect_count=2)
             return final
         self.after_return = capture
         result = self.cli("start")
@@ -260,11 +385,12 @@ class BatchTests(unittest.TestCase):
         events = ledger.list_batch_events(result["batch_id"])
         receipt = next(e["payload"] for e in events
                        if e["event_type"] == "phase-accepted" and e["payload"]["role"] == "reviewer")
-        self.assertEqual(receipt["review_schema"], "review-judgment/v2")
+        self.assertEqual(receipt["review_schema"], "review-judgment/v3")
         self.assertEqual(receipt["fingerprint_scheme"], "snapshot-finding/v2")
+        self.assertEqual(receipt["reconnect_count"], 2)
         self.assertEqual(receipt["output_sha256"], codex_exec.digest(outputs[0]))
-        self.assertEqual(receipt["packet_version"], "batch-exec/v3")
-        self.assertEqual(receipt["instructions_sha256"], codex_exec.digest(codex_exec.REVIEWER_INSTRUCTIONS.encode()))
+        self.assertEqual(receipt["packet_version"], "batch-exec/v4")
+        self.assertEqual(receipt["instructions_sha256"], codex_exec.digest(codex_exec.reviewer_instructions().encode()))
         for ref, judgment in json.loads(outputs[0])["items"].items():
             for finding in judgment["findings"]:
                 self.assertNotIn("fingerprint", finding)
@@ -476,7 +602,7 @@ class BatchTests(unittest.TestCase):
         def legacy_list(slots):
             return json.dumps({"items": [{"member_ref": k, "result": v} for k, v in slots.items()]})
 
-        for encode, code in [(duplicate, "duplicate-json-key"), (legacy_list, "invalid-batch-shape")]:
+        for encode, code in [(duplicate, "conflicting-review-member"), (legacy_list, "invalid-batch-shape")]:
             with self.subTest(code=code), tempfile.TemporaryDirectory() as d:
                 self.state = Path(d) / "state"
                 self.calls.clear()
@@ -488,6 +614,228 @@ class BatchTests(unittest.TestCase):
                 self.assertEqual(failed["diagnostic"], code)
                 self.assertEqual(self.calls, [("reviewer", 3)])
                 self.assertTrue(all(s["review"]["artifact_id"] is None for s in failed["artifact_summaries"]))
+
+    def test_identical_reviewer_member_is_accepted_once_and_audited(self):
+        def repeat(role, final):
+            if role != "reviewer":
+                return final
+            slots = json.loads(final.output)["items"]
+            ref = next(iter(slots))
+            raw = '{"items":{' + json.dumps(ref) + ':' + json.dumps(slots[ref]) + ',' + json.dumps(slots)[1:] + '}'
+            return codex_exec.Final(final.thread, raw.encode())
+        self.after_return = repeat
+        done = self.cli("start")
+        self.assertEqual(done["review_counts"]["findings"], 2)
+        events = StateStore(self.state / "state.db").list_batch_events(done["batch_id"])
+        receipt = next(e["payload"] for e in events if e["event_type"] == "phase-accepted")
+        self.assertEqual(list(receipt["identical_member_repetitions"].values()), [1])
+
+    def test_cross_file_review_uses_both_snapshots_through_final_report(self):
+        target = self.root / "first/AGENTS.md"
+        target.write_text("Preview v1 invokes apply.\n")
+        (self.root / "second/AGENTS.md").write_text("Preview v1 invokes plan.\n")
+        observed = []
+        ordinary_turn = self.turn
+        def transport(prompt, *, instructions, output_schema=None):
+            packet = json.loads(prompt)
+            if packet.get("role") == "cross-file-reviewer":
+                self.assertEqual(len(packet["documents"]), 2)
+                self.assertTrue(output_schema)
+                return codex_exec.Final("cross-thread", json.dumps({"verdict": "confirmed",
+                    "reason": "同一入口要求两种命令。", "edit_assumption": "以第二份说明的 plan 为准。"}).encode())
+            if packet["role"] == "reviewer":
+                slots = {}
+                by_path = {v["artifact_relative_path"]: v for v in packet["items"]}
+                self.assertEqual(set(output_schema["properties"]["items"]["required"]),
+                                 {i["member_ref"] for i in packet["items"]})
+                for path, item in by_path.items():
+                    row = result_for("reviewer", item)
+                    if path == "first/AGENTS.md":
+                        peer = by_path["second/AGENTS.md"]
+                        row["findings"][0]["supporting_quotes"] = [{"member_ref": peer["member_ref"],
+                            "quote": peer["artifact_model_view"].strip()}]
+                    else:
+                        row["findings"] = []
+                    slots[item["member_ref"]] = row
+                return codex_exec.Final("discovery-thread", json.dumps({"items": slots}).encode())
+            finding = packet["items"][0]["validated_findings"][0]
+            observed.append((packet["role"], finding["evidence_sources"], finding["edit_assumption"]))
+            return ordinary_turn(prompt, instructions=instructions)
+        self.turn = transport
+        done = self.cli("start", "--output", "tui-final")
+        self.assertEqual(done["review_counts"], {"reviewed_files": 3, "findings": 1, "proposals": 1})
+        self.assertEqual([r for r, _, _ in observed], ["proposer", "proposal-assessor"])
+        self.assertEqual(observed[0][1:], observed[1][1:])
+        for role in ("review", "proposal", "assessment"):
+            content = Path(done["reports"][role]["path"]).read_text()
+            self.assertIn("跨文件", content)
+            self.assertIn("以第二份说明的 plan 为准。", content)
+        history, = self.cli("status", done["batch_id"])["batches"]
+        summary = next(s for s in history["artifact_summaries"] if s["findings"])
+        finding, = summary["findings"]
+        self.assertEqual(len(finding["evidence_sources"]), 2)
+        self.assertIn("以第二份说明的 plan 为准。", finding["proposal"]["rationale"])
+        check, = summary["cross_file_checks"]
+        self.assertEqual(check["verdict"], "confirmed")
+        self.assertEqual(check["sources"], finding["evidence_sources"])
+        self.assertEqual(target.read_text(), "Preview v1 invokes apply.\n")
+
+    def relation_turn(self, *, verdict="confirmed", wrong_ref=False, stale_during=None,
+                      local=False, bad_verdict=False):
+        ordinary = self.turn
+        owner, peer = "first/AGENTS.md", "second/AGENTS.md"
+        (self.root / owner).write_text("Preview invokes apply.\nAlways stop when preview invokes apply.\n")
+        (self.root / peer).write_text("Preview invokes plan.\n")
+        (self.root / "AGENTS.md").write_text("Relay converts apply to plan for version 2.\n")
+        seen = []
+        def turn(prompt, *, instructions, output_schema=None):
+            packet = json.loads(prompt)
+            role = packet["role"]
+            seen.append(role)
+            if role == "reviewer":
+                slots = {}
+                items = {i["artifact_relative_path"]: i for i in packet["items"]}
+                for path, item in items.items():
+                    row = result_for(role, item)
+                    if path == owner:
+                        finding = row["findings"][0]
+                        finding["evidence"] = "Preview invokes apply."
+                        finding["impact_scope"] = "cross-artifact"
+                        references = [owner] if local else [peer, "AGENTS.md"]
+                        finding["supporting_quotes"] = [
+                            {"member_ref": items[owner if wrong_ref else path]["member_ref"],
+                             "quote": items[path]["artifact_model_view"].splitlines()[-1]} for path in references]
+                    else:
+                        row["findings"] = []
+                    slots[item["member_ref"]] = row
+                return codex_exec.Final("discovery", json.dumps({"items": slots}).encode())
+            if role == "cross-file-reviewer":
+                self.assertEqual(len(packet["documents"]), 3)
+                data = {"verdict": verdict, "reason": "已对照适用范围和中转规则。",
+                        "edit_assumption": "假设以入口契约为准。" if verdict == "confirmed" else ""}
+                if bad_verdict:
+                    del data["reason"]
+                return codex_exec.Final("verify", json.dumps(data).encode())
+            result = ordinary(prompt, instructions=instructions, output_schema=output_schema)
+            if stale_during == role:
+                (self.root / peer).write_text("The peer has changed.\n")
+            return result
+        self.turn = turn
+        return seen
+
+    def test_verified_compatible_or_insufficient_does_not_become_a_proposal(self):
+        base_turn = self.turn
+        for verdict in ("compatible", "insufficient"):
+            with self.subTest(verdict=verdict):
+                self.state = self.state.parent / verdict
+                self.turn = base_turn
+                seen = self.relation_turn(verdict=verdict)
+                done = self.cli("start")
+                self.assertEqual(seen, ["reviewer", "cross-file-reviewer"])
+                self.assertEqual((done["review_counts"]["findings"], done["report_roles"]), (0, ["review"]))
+                events = StateStore(self.state / "state.db").list_batch_events(done["batch_id"])
+                verified, = [e["payload"] for e in events if e["event_type"] == "cross-check-result"]
+                self.assertEqual(len(done["cross_file_coverage"]["unresolved_candidates"]), int(verdict == "insufficient"))
+                self.assertEqual(verified["verdict"], verdict)
+                self.assertEqual(len(verified["source_snapshots"]), 3)
+
+    def test_cross_impact_and_single_file_evidence_remain_a_local_finding(self):
+        ordinary = self.turn
+        for local in (True, False):
+            with self.subTest(local=local):
+                self.state = self.state.parent / str(local)
+                self.turn = ordinary
+                seen = self.relation_turn(verdict="single-file", local=local)
+                done = self.cli("start")
+                self.assertEqual("cross-file-reviewer" in seen, not local)
+                finding, = [f for m in done["artifact_summaries"] for f in m["findings"]]
+                self.assertEqual({s["relative_path"] for s in finding["evidence_sources"]}, {"first/AGENTS.md"})
+                self.assertNotIn("edit_assumption", finding)
+                self.assertIsNotNone(finding["proposal"])
+
+    def test_invalid_cross_evidence_and_malformed_verdict_stop_before_any_review_commits(self):
+        ordinary = self.turn
+        for case, reason in (("wrong_ref", "evidence-not-in-snapshot"), ("bad_verdict", "cross-file-check-failed")):
+            with self.subTest(case=case):
+                self.state = self.state.parent / case
+                self.turn = ordinary
+                seen = self.relation_turn(**{case: True})
+                failed = self.cli("start", expected=2)
+                self.assertEqual(failed["diagnostic"], reason)
+                self.assertEqual(failed["reports"], {})
+                self.assertNotIn("proposer", seen)
+                self.assertEqual(failed["review_counts"]["reviewed_files"], 0)
+
+    def test_changed_peer_blocks_pending_edit_on_return_and_on_resume(self):
+        initial = self.turn
+        for role in ("proposer", "proposal-assessor", "resume"):
+            with self.subTest(role=role):
+                self.state = self.state.parent / role
+                self.turn = initial
+                seen = self.relation_turn(stale_during=role)
+                if role == "resume":
+                    def interrupt(role, rows):
+                        if role == "proposer":
+                            raise codex_exec.TurnError("codex-unavailable")
+                    self.before_return = interrupt
+                    failed = self.cli("start", expected=2)
+                    (self.root / "second/AGENTS.md").write_text("Changed during interruption.")
+                    seen.clear()
+                    done = self.cli("resume", failed["batch_id"])
+                    self.assertEqual(seen, [])
+                    self.before_return = lambda role, rows: None
+                else:
+                    done = self.cli("start")
+                self.assertEqual((done["workflow_status"], done["review_counts"]["proposals"]), ("PARTIAL", 0))
+                self.assertNotIn("assessment", done["reports"])
+                owner = next(m for m in done["artifact_summaries"] if m["relative_path"] == "first/AGENTS.md")
+                self.assertEqual(owner["disposition"], "BLOCKED")
+                self.assertEqual(owner["changed_evidence_source"]["relative_path"], "second/AGENTS.md")
+                self.assertEqual(len(owner["findings"]), 1)
+
+    def test_generation_schema_reaches_the_codex_process(self):
+        observed = []
+        def inspect(args, **kwargs):
+            packet = json.loads(kwargs["input"])
+            self.assertIn("--output-schema", args)
+            schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_text())
+            slots = schema["properties"]["items"]
+            observed.append(slots)
+            self.assertFalse(slots["additionalProperties"])
+            self.assertEqual(set(slots["required"]), {i["member_ref"] for i in packet["items"]})
+            raise OSError("end of schema inspection")
+        with patch("shutil.which", return_value="/bin/codex"), patch.object(subprocess, "run", inspect):
+            done = self.cli("start", expected=2, transport=True)
+        self.assertEqual(done["diagnostic"], "codex-launch-failed")
+        self.assertEqual(len(observed), 1)
+
+    def test_duplicate_fallback_never_masks_missing_members_or_nested_duplicates(self):
+        for case, code in (("missing", "incomplete-member-coverage"), ("nested", "duplicate-json-key")):
+            with self.subTest(case=case):
+                self.state = self.state.parent / case
+                def corrupt(role, final):
+                    slots = json.loads(final.output)["items"]
+                    ref, value = slots.popitem()
+                    if case == "missing":
+                        slots.popitem()
+                    body = json.dumps(value)
+                    if case == "nested":
+                        body = '{"summary":"One finding.",' + body[1:]
+                    pair = json.dumps(ref) + ':' + body
+                    raw = '{"items":{' + pair + ',' + pair + ',' + json.dumps(slots)[1:] + '}'
+                    return codex_exec.Final(final.thread, raw.encode())
+                self.after_return = corrupt
+                stopped = self.cli("start", expected=2)
+                self.assertEqual(stopped["diagnostic"], code)
+                self.assertEqual(stopped["reports"], {})
+
+    def test_split_review_reports_which_files_could_be_compared(self):
+        with patch.object(codex_exec, "INPUT_CHAR_LIMIT", self.review_packet_limit(2)):
+            done = self.cli("start")
+        coverage = done["cross_file_coverage"]
+        self.assertTrue(coverage["split_across_groups"])
+        self.assertEqual([len(g) for g in coverage["accepted_review_groups"]], [2, 1])
+        self.assertEqual(coverage, self.cli("status", done["batch_id"])["batches"][0]["cross_file_coverage"])
 
     def test_six_dispatched_files_require_six_judgments(self):
         for folder in ("third", "fourth", "fifth"):
@@ -586,9 +934,20 @@ class BatchTests(unittest.TestCase):
                 ids = [m for v in accepted for m in v["members"]]
                 self.assertEqual(len(set(ids)), len(e["members"]))
 
+    def review_packet_limit(self, count):
+        # Measure the actual contract so guide/schema revisions do not change which boundary is exercised.
+        packet, _ = batch_workflow.empty_packet("reviewer", "a" * 24)
+        for index, file in enumerate(sorted(self.root.rglob("AGENTS.md"))[:count]):
+            ref = str(index).zfill(16)
+            packet["items"].append(dict(member_ref=ref, artifact_relative_path=file.relative_to(self.root).as_posix(),
+                                        artifact_model_view=file.read_text(), review_schema="review-judgment/v3"))
+            packet["response_shape"]["items"][ref] = "required: complete result matching contract"
+        return len(codex_exec.canonical(packet))
+
     def test_lower_host_character_limit_is_reused_on_resume(self):
+        cap = self.review_packet_limit(2)
         def reject(role, rows):
-            raise codex_exec.TurnError("model-input-too-large", max_chars=4800)
+            raise codex_exec.TurnError("model-input-too-large", max_chars=cap)
         self.before_return = reject
         failed = self.cli("start", expected=2)
         self.assertEqual(failed["diagnostic_detail"]["next_action"], "resume-with-smaller-groups")
@@ -598,15 +957,15 @@ class BatchTests(unittest.TestCase):
         events = StateStore(self.state / "state.db").list_batch_events(failed["batch_id"])
         for e in events:
             if e["event_type"] == "phase-accepted":
-                self.assertLessEqual(e["payload"]["prompt_chars"], 4800)
-                self.assertEqual(e["payload"]["input_char_limit"], 4800)
+                self.assertLessEqual(e["payload"]["prompt_chars"], cap)
+                self.assertEqual(e["payload"]["input_char_limit"], cap)
 
     def test_preflight_split_resume_after_pending_file_disappears(self):
         def interrupt(role, rows):
             if role == "reviewer" and len(self.calls) == 2:
-                raise codex_exec.TurnError("codex-launch-or-timeout")
+                raise codex_exec.TurnError("codex-process-timeout")
         self.before_return = interrupt
-        with patch.object(codex_exec, "INPUT_CHAR_LIMIT", 4950):
+        with patch.object(codex_exec, "INPUT_CHAR_LIMIT", self.review_packet_limit(2)):
             failed = self.cli("start", expected=2)
             self.assertEqual(self.calls, [("reviewer", 2), ("reviewer", 1)])
             missing, = [m for m in failed["artifact_summaries"] if not m["review"]["artifact_id"]]
@@ -689,12 +1048,12 @@ class BatchTests(unittest.TestCase):
                 if len(rows) > 1:
                     raise codex_exec.TurnError("model-context-limit")
                 if self.calls.count(("reviewer", 1)) == 2:
-                    raise codex_exec.TurnError("codex-launch-or-timeout")
+                    raise codex_exec.TurnError("codex-process-timeout")
 
         self.before_return = reject_group_then_interrupt
         batch_id = self.cli("start", expected=2)["batch_id"]
         partial = self.cli("resume", batch_id, expected=2)
-        self.assertEqual(partial["diagnostic"], "codex-launch-or-timeout")
+        self.assertEqual(partial["diagnostic"], "codex-process-timeout")
         self.assertEqual(sum(bool(s["review"]["artifact_id"]) for s in partial["artifact_summaries"]), 1)
         self.assertTrue(all(role == "reviewer" for role, _ in self.calls))
         self.before_return = lambda role, rows: None
@@ -834,11 +1193,14 @@ class BatchTests(unittest.TestCase):
         self.assertTrue(all(s["review"]["artifact_id"] is None for s in failed["artifact_summaries"]))
 
     def test_json_syntax_rejection_has_position_without_raw_output(self):
-        self.after_return = lambda role, final: codex_exec.Final(final.thread, b'{\nprivate-text')
+        self.after_return = lambda role, final: codex_exec.Final(final.thread, b'{\nprivate-text', reconnect_count=1)
         failed = self.cli("start", expected=2)
         self.assertEqual(failed["diagnostic"], "invalid-response-json")
         self.assertEqual(failed["diagnostic_detail"], {"stage": "response-envelope", "line": 2, "column": 1})
         self.assertNotIn("private-text", json.dumps(failed))
+        self.assertEqual(self.calls, [("reviewer", 3)])
+        self.assertEqual(failed["review_counts"]["findings"], 0)
+        self.assertEqual(failed["last_event"]["payload"]["reconnect_count"], 1)
 
     def test_changed_snapshot_during_assessment(self):
         def change(role, rows):
@@ -894,10 +1256,14 @@ class BatchTests(unittest.TestCase):
                     if current == role:
                         changed.write_text("changed during model turn\n")
                 self.before_return = change
-                result = self.cli("start")
+                result = self.cli_with_notices("start")
                 item = next(s for s in result["artifact_summaries"] if s["relative_path"].startswith("second"))
                 self.assertEqual(item["disposition"], "SNAPSHOT_STALE")
                 self.assertIsNone(item["proposal"]["artifact_id"])
+                events = StateStore(self.state / "state.db").list_batch_events(result["batch_id"])
+                self.assertTrue(any(e["event_type"] == "phase-superseded" and
+                                    e["payload"].get("transport_notices") == {"error": 1, "item.error": 1}
+                                    for e in events))
 
     def test_report_operations_require_a_real_directory(self):
         from nlp_refinement.reports import directory

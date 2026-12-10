@@ -55,7 +55,17 @@ def render(batch, role, summaries):
         sections.extend(["## 文件", block(item["relative_path"]), "快照 " + item["snapshot_hash"],
                          "状态 " + item["disposition"]])
         record = item["records"][role]
+        for finding in item["findings"] if record else ():
+            if finding.get("edit_assumption"):
+                sections.extend([finding["finding_id"] + " · 跨文件发现", block(finding["cross_file_reason"]),
+                                 "修改采用的假设（供人工决定）", block(finding["edit_assumption"])])
+            for source in finding.get("evidence_sources", []):
+                label = source["relative_path"] + (f" 第 {source['line']} 行" if source["line"] else "")
+                sections.extend([block(label), "快照 " + source["snapshot_hash"], block(source["quote"])])
         if role == "review":
+            for check in item.get("cross_file_checks", []):
+                if check["verdict"] == "insufficient":
+                    sections.extend(["跨文件候选 · 证据不足，未计入发现", block(check["reason"])])
             for finding in (record or {}).get("findings", []):
                 line = item["evidence_lines"].get(finding["fingerprint"])
                 label = f"原文证据（第 {line} 行）" if line else "原文证据"

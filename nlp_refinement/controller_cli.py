@@ -176,6 +176,8 @@ def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]
     draft = store.phase_record(run_id, "proposer")
     independent = store.phase_record(run_id, "proposal-assessor")
     edits = {p["finding_id"]: p for p in (draft or {}).get("proposals", [])}
+    origins = store.phase_record(run_id, "review-evidence") or {}
+    checks = store.phase_record(run_id, "cross-file-checks") or []
     rendered_findings: list[dict[str, Any]] = []
     for finding in findings:
         source = review_by_fingerprint.get(str(finding["fingerprint"]), {})
@@ -186,6 +188,7 @@ def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]
             "severity": finding["origin_severity"],
             "gate": finding["effective_gate"],
             "status": finding["status"],
+            **origins.get(finding["fingerprint"], {}),
             "evidence_line": locations.get(finding["fingerprint"]),
             "statement": source.get("statement"),
             "evidence": source.get("evidence"),
@@ -204,7 +207,13 @@ def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]
             },
         })
     disposition = workflow_disposition(run, findings, artifacts)
+    dependency = None
+    if disposition == "BLOCKED":
+        dependency = next((e["payload"]["dependency"] for e in reversed(store.list_events(run_id))
+                           if e["event_type"] == "controller-preflight-failure" and "dependency" in e["payload"]), None)
     return {
+        **({"changed_evidence_source": dependency} if dependency else {}),
+        **({"cross_file_checks": checks} if checks else {}),
         "relative_path": item["relative_path"],
         "run_id": run_id,
         "disposition": disposition,
@@ -268,7 +277,14 @@ def _batch_view(store, batch, write, listing_only):
         "findings": sum(s["review"]["finding_count"] for s in summaries),
         "proposals": sum(s["proposal"]["proposal_count"] for s in summaries),
     }
-    return {**rejection, **row, "status": batch["status"], "review_counts": counts,
+    accepted_reviews = [e["payload"] for e in events if e["event_type"] == "phase-accepted"
+                        and e["payload"].get("packet_version") == "batch-exec/v4"]
+    groups = [sorted(b["artifact_relative_path"] for b in r["member_bindings"].values()) for r in accepted_reviews]
+    unresolved = [{"relative_path": item["relative_path"], "reason": check["reason"]}
+                  for item in summaries for check in item.get("cross_file_checks", []) if check["verdict"] == "insufficient"]
+    coverage = {"accepted_review_groups": groups, "split_across_groups": len(groups) > 1,
+                "unresolved_candidates": unresolved}
+    return {**rejection, **row, "cross_file_coverage": coverage, "status": batch["status"], "review_counts": counts,
             "artifact_summaries": summaries, "report_roles": roles, "reports": links, "last_event": last}
 
 

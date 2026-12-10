@@ -1160,9 +1160,10 @@ class StateStore:
 
     def block_for_controller_preflight(
         self, run_id: str, expected_revision: int, lease_token: str, reason_code: str, now: int,
+        *, dependency: dict | None = None,
     ) -> dict[str, Any]:
         """Stop before dispatch when the controller cannot safely read an artifact."""
-        if reason_code not in {"artifact-unavailable"}:
+        if reason_code not in {"artifact-unavailable", "evidence-snapshot-stale"}:
             raise ValueError("controller preflight reason is invalid")
         with self._transaction() as connection:
             run = self._require_run(connection, run_id)
@@ -1175,7 +1176,7 @@ class StateStore:
             updated = self._write_run(connection, run, now)
             self._record_event(
                 connection, run_id, updated["revision"], "controller-preflight-failure",
-                {"reason_code": reason_code}, now,
+                {"reason_code": reason_code, **({"dependency": dependency} if dependency else {})}, now,
             )
         return updated
 

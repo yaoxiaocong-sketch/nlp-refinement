@@ -132,7 +132,7 @@ def build_child_contract(role: str) -> dict[str, Any]:
             "output_schema": REVIEW_JUDGMENT_SCHEMA,
             "top_level_fields": sorted(_REVIEW_FIELDS),
             "top_level_literal_fields": dict(_REVIEW_TOP_LEVEL_LITERAL_FIELDS),
-            "collection_item_fields": {"findings": sorted(JUDGMENT_FINDING_FIELDS)},
+            "collection_item_fields": {"findings": sorted(JUDGMENT_FINDING_FIELDS | {"supporting_quotes"})},
             "field_constraints": {
                 "findings": {
                     "nonempty_string_fields": sorted(JUDGMENT_FINDING_FIELDS),
@@ -153,6 +153,7 @@ def build_child_contract(role: str) -> dict[str, Any]:
                 "This is the review disposition. A blocked action in the artifact does not by itself require "
                 "a blocking review disposition.",
                 "P0 requires direct or corroborated evidence.",
+                "Each finding includes supporting_quotes, an array of {member_ref, quote} for every additional necessary passage, including other passages of the same file. The primary evidence belongs to the member receiving the proposed edit. Report a joint defect only once.",
                 "The root assigns each finding fingerprint. Omit it from your response.",
             ],
             "prohibitions": _CHILD_PROHIBITIONS + [
@@ -213,7 +214,7 @@ def build_child_contract(role: str) -> dict[str, Any]:
     else:
         raise WorkflowStateError("unsupported child role")
     canonical = {
-        "contract_version": {"reviewer": "tui-child-contract/v12", "proposer": "tui-child-contract/v8",
+        "contract_version": {"reviewer": "tui-child-contract/v13", "proposer": "tui-child-contract/v8",
                              "proposal-assessor": "tui-child-contract/v10"}[role],
         "output_mode": "exactly-one-json-object",
         **body,
@@ -430,7 +431,7 @@ def _read_current_artifact_bytes(project_root: Path, relative_path: str) -> tupl
 
 
 def _validated_findings(
-    findings: list[dict[str, Any]], review: dict[str, Any], review_artifact_id: str,
+    findings: list[dict[str, Any]], review: dict[str, Any], review_artifact_id: str, origins: dict,
 ) -> list[dict[str, Any]]:
     try:
         review_result = json.loads(str(review["body"]))
@@ -456,6 +457,7 @@ def _validated_findings(
                 "evidence": source.get("evidence"),
                 "recommendation": source.get("recommendation"),
                 "evidence_refs": [review_artifact_id],
+                **origins.get(finding["fingerprint"], {}),
             }
         )
     return rendered
@@ -477,7 +479,8 @@ def build_proposal_handoff(store: StateStore, project_root: Path, run_id: str) -
     if review is None:
         raise WorkflowStateError("accepted review artifact is missing")
     review_artifact_id = str(review["artifact_id"])
-    validated_findings = _validated_findings(findings, review, review_artifact_id)
+    origins = store.phase_record(run_id, "review-evidence") or {}
+    validated_findings = _validated_findings(findings, review, review_artifact_id, origins)
     required_target_invariant_by_finding = {
         finding["finding_id"]: finding["invariant_id"]
         for finding in validated_findings
@@ -580,6 +583,8 @@ def _wire_items(result, schema, fields, collection):
 
 def bind_proposal_intent(result, handoff, proposer_thread):
     proposals = []
+    assumptions = {f["finding_id"]: f["edit_assumption"] for f in handoff.get("validated_findings", [])
+                   if f.get("edit_assumption")}
     for index, item in enumerate(_wire_items(result, PROPOSAL_INTENT, _INTENT_FIELDS, "proposals")):
         _wire_fields(item, _INTENT_ITEM_FIELDS, f"result.proposals[{index}]")
         key = item["finding_id"]
@@ -590,6 +595,9 @@ def bind_proposal_intent(result, handoff, proposer_thread):
         if not isinstance(extras, list) or any(not isinstance(v, str) or not v.strip() for v in extras):
             raise WorkflowValidationError("field-value-constraint", "invalid additional target invariants")
         proposal = {k: v for k, v in item.items() if k != "additional_target_invariants"}
+        if key in assumptions:
+            rationale = _require_nonempty_string(proposal["rationale"], message="proposal rationale required")
+            proposal["rationale"] = f"修改假设（供人工决定）：{assumptions[key]}\n{rationale}"
         proposals.append(dict(proposal, target_reference=handoff["artifact_relative_path"],
                               causal_evidence_refs=[handoff["review_artifact_id"]],
                               authorization_basis=_DRAFT_LITERAL_FIELDS["authorization_basis"],

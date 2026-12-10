@@ -126,11 +126,11 @@ class TuiWorkflowTests(unittest.TestCase):
             "contradicted": ["contradicting_evidence"],
         })
         reviewer = build_child_contract("reviewer")
-        self.assertEqual(reviewer["contract_version"], "tui-child-contract/v12")
+        self.assertEqual(reviewer["contract_version"], "tui-child-contract/v13")
         guidance = " ".join(reviewer["semantic_requirements"])
         for boundary in ("delegates a check", "action the reader must take", "preserves behavior"):
             self.assertIn(boundary, guidance)
-        self.assertEqual(reviewer["output_schema"], "review-judgment/v2")
+        self.assertEqual(reviewer["output_schema"], "review-judgment/v3")
         self.assertIn("findings", reviewer["collection_item_fields"])
         review_schema = json.loads(
             (ROOT / "nlp_refinement/resources/schemas/v6/review-result.schema.json").read_text(encoding="utf-8")
@@ -138,11 +138,11 @@ class TuiWorkflowTests(unittest.TestCase):
         self.assertEqual(set(reviewer["top_level_fields"]), set(review_schema["properties"]))
         self.assertEqual(
             set(reviewer["collection_item_fields"]["findings"]),
-            set(review_schema["properties"]["findings"]["items"]["properties"]) - {"fingerprint"},
+            set(review_schema["properties"]["findings"]["items"]["properties"]) - {"fingerprint"} | {"supporting_quotes"},
         )
         self.assertEqual(
             reviewer["top_level_literal_fields"],
-            {"schema_version": "review-judgment/v2", "phase_name": "review"},
+            {"schema_version": "review-judgment/v3", "phase_name": "review"},
         )
         constraints = reviewer["field_constraints"]["findings"]
         self.assertNotIn("fingerprint", constraints["nonempty_string_fields"])
@@ -182,9 +182,9 @@ class TuiWorkflowTests(unittest.TestCase):
                         with self.assertRaises(FindingRuleError) as rejected:
                             validate_finding_assessment(*args)
                         self.assertEqual(rejected.exception.field, "effective_gate")
-        for method in ("who produces it", "what happens if it is unavailable",
-                       "the same object used later"):
-            self.assertIn(method, codex_exec.REVIEWER_INSTRUCTIONS)
+        for method in ("产生它的上一步", "缺失时指出",
+                       "校验对象与实际对象"):
+            self.assertIn(method, codex_exec.reviewer_instructions())
             self.assertNotIn(method, codex_exec.INSTRUCTIONS)
             self.assertNotIn(method, " ".join(contract["semantic_requirements"]))
             for role in ("proposer", "proposal-assessor"):

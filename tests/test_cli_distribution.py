@@ -36,16 +36,17 @@ class CliDistributionTests(unittest.TestCase):
         self.assertEqual(build_parser().prog, "nlp-refinement")
         self.assertEqual(build_controller_parser().prog, "nlp-refinement-controller")
 
-    def test_distribution_keeps_only_protocol_resources_used_by_the_tui_workflow(self) -> None:
+    def test_distribution_declares_resources_used_by_the_workflow(self) -> None:
         with (ROOT / "pyproject.toml").open("rb") as handle:
             package = tomllib.load(handle)
 
         resource_root = ROOT / "nlp_refinement" / "resources"
         self.assertTrue((resource_root / "schemas" / "v6" / "review-result.schema.json").is_file())
         self.assertTrue((resource_root / "schemas" / "inventory" / "v3" / "artifact-inventory.schema.json").is_file())
+        self.assertTrue((resource_root / "reviewer.md").is_file())
         self.assertEqual(
             package["tool"]["setuptools"]["package-data"]["nlp_refinement.resources"],
-            ["schemas/v6/review-result.schema.json", "schemas/inventory/v3/*.json", "schemas/ledger/v1/*.json"],
+            ["reviewer.md", "schemas/v6/review-result.schema.json", "schemas/inventory/v3/*.json", "schemas/ledger/v1/*.json"],
         )
 
     def test_normal_command_does_not_expose_retired_host_execution(self) -> None:

@@ -29,9 +29,10 @@ REQUIRED_REVIEW_FINDING = {
 }
 
 
-REVIEW_JUDGMENT_SCHEMA = "review-judgment/v2"
+REVIEW_JUDGMENT_SCHEMA = "review-judgment/v3"
 JUDGMENT_FINDING_FIELDS = REQUIRED_REVIEW_FINDING - {"fingerprint"}
 FINGERPRINT_SCHEME = "snapshot-finding/v2"
+SOURCED_FINGERPRINT_SCHEME = "snapshot-finding-with-sources/v1"
 
 
 class ReviewInputError(ValueError):
@@ -117,7 +118,17 @@ def validate_review_result(result: dict[str, Any]) -> None:
         fingerprints.add(finding["fingerprint"])
 
 
-def materialize_review_judgment(judgment, handoff):
+def finding_fingerprint(handoff, finding, sources):
+    identity = [FINGERPRINT_SCHEME, handoff["artifact_relative_path"], handoff["snapshot_hash"],
+                finding["category"], finding["invariant_id"], finding["evidence"]]
+    if len(sources) > 1:
+        identity[0] = SOURCED_FINGERPRINT_SCHEME
+        identity.append(sorted((s["relative_path"], s["snapshot_hash"], s["quote"]) for s in sources))
+    encoded = json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def materialize_review_judgment(judgment, handoff, *, source_sets=None):
     """Bind verbatim evidence to this snapshot and form the v6 ledger record."""
     _validate_review_fields(judgment, REVIEW_JUDGMENT_SCHEMA, JUDGMENT_FINDING_FIELDS)
     text = handoff["artifact_model_view"]
@@ -131,10 +142,7 @@ def materialize_review_judgment(judgment, handoff):
         if offset < 0:
             raise ReviewRuleError("evidence-not-in-snapshot", f"{path}.evidence",
                                   "expected verbatim substring of the dispatched artifact")
-        identity = [FINGERPRINT_SCHEME, handoff["artifact_relative_path"], handoff["snapshot_hash"],
-                    finding["category"], finding["invariant_id"], quote]
-        encoded = json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        fingerprint = hashlib.sha256(encoded).hexdigest()
+        fingerprint = finding_fingerprint(handoff, finding, source_sets[index] if source_sets else ())
         if fingerprint in seen:
             raise ReviewRuleError("review-duplicate-identity", path, "duplicate grounded finding identity")
         seen.add(fingerprint)

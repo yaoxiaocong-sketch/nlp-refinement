@@ -1,4 +1,5 @@
 import json
+from importlib import resources
 from pathlib import Path
 import subprocess
 import unittest
@@ -12,7 +13,7 @@ class TransportTests(unittest.TestCase):
         def run(argv, *, cwd, input, **kwargs):
             config = next(arg for arg in argv if arg.startswith("model_instructions_file="))
             path = Path(json.loads(config.split("=", 1)[1]))
-            self.assertEqual(path.read_text(), codex_exec.REVIEWER_INSTRUCTIONS)
+            self.assertEqual(path.read_bytes(), resources.files("nlp_refinement.resources").joinpath("reviewer.md").read_bytes())
             self.assertEqual(input, b"packet")
             self.assertEqual(argv[1:3], ["--no-daemon", "exec"])
             self.assertIn("--ignore-user-config", argv)
@@ -21,7 +22,7 @@ class TransportTests(unittest.TestCase):
             Path(argv[argv.index("-o") + 1]).write_bytes(output)
             return subprocess.CompletedProcess(argv, returncode, b"\n".join(json.dumps(e).encode() for e in events), stderr)
         with patch("shutil.which", return_value="/bin/codex"), patch("subprocess.run", side_effect=run):
-            return codex_exec.execute(b"packet", instructions=codex_exec.REVIEWER_INSTRUCTIONS)
+            return codex_exec.execute(b"packet", instructions=codex_exec.reviewer_instructions())
 
     def test_receipt_requires_matching_final_and_rejects_tool_events(self):
         events = [{"type": "thread.started", "thread_id": "abc"}, {"type": "turn.started"},
@@ -30,6 +31,8 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.turn(events).thread, "abc")
         with self.assertRaisesRegex(codex_exec.TurnError, "final-mismatch"):
             self.turn(events, output=b"wrong")
+        with self.assertRaisesRegex(codex_exec.TurnError, "final-mismatch"):
+            self.turn(events, output=b"{}\n\n")
         with self.assertRaisesRegex(codex_exec.TurnError, "tool-event"):
             self.turn([*events[:2], {"type": "item.started", "item": {"type": "command_execution"}}, *events[2:]])
 
@@ -48,6 +51,41 @@ class TransportTests(unittest.TestCase):
         ):
             with self.subTest(event=event), self.assertRaisesRegex(codex_exec.TurnError, "^codex-exit-1$"):
                 self.turn([event], returncode=1)
+
+    def test_reconnect_notice_needs_an_active_turn_and_a_verified_final(self):
+        start = [{"type": "thread.started", "thread_id": "abc"}, {"type": "turn.started"}]
+        notice = {"type": "error", "message": "Reconnecting... 2/5 (workspace routing discovery timed out)"}
+        second = {"type": "error", "message": "Reconnecting... 3/5 (request timed out)"}
+        message = {"type": "item.completed", "item": {"type": "agent_message", "text": "{}"}}
+        end = {"type": "turn.completed"}
+        events = [*start, notice, second, message, end]
+        self.assertEqual(self.turn(events).reconnect_count, 2)
+        discovery_retry = dict(notice, message="Reconnecting... 2/5 (workspace routing discovery failed)")
+        self.assertEqual(self.turn([*start, discovery_retry, message, end]).reconnect_count, 1)
+        self.assertEqual(self.turn([*start, message, end]).reconnect_count, 0)
+        switched = {"type": "item.completed", "item": {"type": "error", "id": "w1", "message": "new wording"}}
+        recovered = self.turn([*start, dict(notice, message="a future CLI diagnostic"), switched, message, end])
+        self.assertEqual(recovered.transport_notices, {"error": 1, "item.error": 1})
+        self.assertEqual(self.turn([*start, message, switched, end]).transport_notices, {"item.error": 1})
+        for invalid in (
+            [notice, *start, message, end], [start[0], notice, start[1], message, end],
+            [*start, message, end, notice], [switched, *start, message, end],
+            [*start, notice, end, message], [*start, notice, end], [*start, notice, message],
+            [*start, notice, message, message, end], [*start, notice, {"type": "turn.failed"}],
+            [*start, notice, {"type": "item.started", "item": {"type": "command_execution"}}, message, end],
+            [*start, dict(notice, detail="unexpected"), message, end],
+            [*start, dict(notice, message=42), message, end],
+            [*start, dict(switched, type="item.started"), message, end],
+            [*start, dict(switched, item={**switched["item"], "command": "hidden"}), message, end],
+            [*start, switched, {"type": "future-event"}, message, end],
+            [*start, switched, {"type": "turn.failed"}, message, end],
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(codex_exec.TurnError):
+                self.turn(invalid)
+        with self.assertRaisesRegex(codex_exec.TurnError, "codex-exit-1"):
+            self.turn(events, returncode=1)
+        with self.assertRaisesRegex(codex_exec.TurnError, "final-mismatch"):
+            self.turn(events, output=b"wrong")
 
     def test_character_limit_requires_pre_turn_rpc_error_and_matching_counts(self):
         rpc = (b'Error: turn/start: turn/start failed: Input exceeds the maximum length of 5 characters. '
@@ -68,3 +106,13 @@ class TransportTests(unittest.TestCase):
     def test_duplicate_json_key_rejected(self):
         with self.assertRaisesRegex(codex_exec.TurnError, "duplicate-json-key"):
             codex_exec.decode(b'{"items":[],"items":[]}')
+
+    def test_route_diagnostic_requires_terminal_host_failure(self):
+        reason = "workspace routing discovery timed out"
+        with self.assertRaisesRegex(codex_exec.TurnError, "^codex-workspace-routing-failed$") as cm:
+            self.turn([{"type": "turn.failed", "error": {"message": reason}}], returncode=1)
+        self.assertEqual(cm.exception.detail["routing_reason"], "timeout")
+        for event in ({"type": "error", "message": reason},
+                      {"type": "item.completed", "item": {"type": "agent_message", "text": reason}}):
+            with self.subTest(event=event), self.assertRaisesRegex(codex_exec.TurnError, "^codex-exit-1$"):
+                self.turn([event], returncode=1)

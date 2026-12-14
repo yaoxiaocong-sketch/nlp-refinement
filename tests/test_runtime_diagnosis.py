@@ -62,6 +62,16 @@ class RuntimeDiagnosisTests(unittest.TestCase):
         self.assertEqual(self.diagnose()["code"], "CONTROLLER_NOT_FOUND")
         self.assertEqual(len(self.calls.read_text().splitlines()), 2)
 
+    def test_candidate_lookup_identifies_a_different_path_file_without_checking_it(self):
+        candidate = self.tool()
+        other = self.bin / CONTROLLER
+        shutil.copy2(candidate, other)
+        result = self.diagnose("--candidate", candidate, success=True)
+        self.assertEqual(result["path_controller"], str(other))
+        self.assertEqual(result["status"], "COMPATIBLE")
+        self.assertEqual(result["executable"], str(candidate))
+        self.assertEqual(self.calls.read_text().splitlines(), [f"{candidate} ['runtime-identity']"])
+
     def test_plugin_selection_survives_fresh_process_and_path_conflict(self):
         # Real console entry points; only the enclosing user-directory layout is disposable.
         scripts = {"nlp-refinement": "refine", CONTROLLER: "controller_cli"}

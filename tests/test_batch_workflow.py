@@ -305,8 +305,12 @@ class BatchTests(unittest.TestCase):
             report = Path(result["reports"][role]["path"])
             self.assertIn(phrase, report.read_text())
             self.assertNotIn("```diff", report.read_text())
-        self.assertEqual(self.cli("status", result["batch_id"])["batches"][0]["artifact_summaries"],
-                         result["artifact_summaries"])
+        history, = self.cli("status", result["batch_id"])["batches"]
+        self.assertEqual(history["batch_id"], result["batch_id"])
+        self.assertEqual(history["artifact_summaries"], result["artifact_summaries"])
+        self.assertEqual(history["report_roles"], result["report_roles"])
+        for role in history["report_roles"]:
+            self.assertEqual(history["reports"][role]["path"], result["reports"][role]["path"])
         self.assertEqual(self.cli("reports", result["batch_id"])["review_counts"], result["review_counts"])
         self.assertEqual((self.root / "AGENTS.md").read_bytes(), original)
 

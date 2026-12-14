@@ -54,6 +54,15 @@ class PluginPackagingTests(unittest.TestCase):
         self.assertIn("--candidate", skill)
         self.assertTrue((ROOT / "scripts/nlp_refinement_runtime_diagnose.py").is_file())
 
+    def test_review_skill_binds_diagnostics_and_links_to_the_checked_record(self) -> None:
+        skill = (ROOT / ".agents/skills/nlp-review-propose/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("answer both questions", skill)
+        self.assertIn("`path_controller`", skill)
+        self.assertIn("different file, say its compatibility is unknown", skill)
+        self.assertIn("`report_roles` and `reports` together", skill)
+        self.assertIn("matching entry returned by `status BATCH_ID` for both fields", skill)
+        self.assertIn("When all listed paths are present, skip export", skill)
+
     def test_authoritative_documents_describe_the_foreground_controller_boundary(self) -> None:
         for path in [ROOT / "AGENTS.md", ROOT / "README.md"]:
             text = path.read_text(encoding="utf-8")

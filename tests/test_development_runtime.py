@@ -180,10 +180,11 @@ class DevelopmentRuntimeTests(unittest.TestCase):
         )
 
         self.assertIn("login=false", skill)
-        self.assertIn("absolute executable returned by that identity", skill)
+        self.assertIn("COMPATIBLE", skill)
+        self.assertIn("maintenance_executable", skill)
         self.assertIn("nlp-refinement-controller start", skill)
         self.assertIn("nlp-refinement-controller resume", skill)
-        self.assertIn("nlp-refinement-batch-codex-exec/v1", skill)
+        self.assertIn("nlp_refinement_runtime_diagnose.py", skill)
         self.assertNotIn("NLP_REFINEMENT_DEVELOPMENT_RUNTIME_DESCRIPTOR", skill)
 
 

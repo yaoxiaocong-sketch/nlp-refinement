@@ -198,7 +198,7 @@ def scorecard_total(scores: Any) -> int:
     return sum(scores.values())
 
 
-def _validate_assessment(value: Any, proposer_id: str) -> None:
+def validate_assessment(value: Any, proposer_id: str) -> None:
     if not isinstance(value, dict) or set(value) != REQUIRED_ASSESSMENT:
         raise PatchProposalInputError("proposal assessment has unexpected or missing fields")
     if not isinstance(value["assessor_id"], str) or not value["assessor_id"].strip():
@@ -256,7 +256,7 @@ def validate_patch_proposal(result: dict[str, Any]) -> None:
                 isinstance(value, str) and value for value in proposal[field]
             ):
                 raise PatchProposalInputError(f"patch proposal {field} must be a non-empty string array")
-        _validate_assessment(proposal["assessment"], result["proposer_id"])
+        validate_assessment(proposal["assessment"], result["proposer_id"])
         review_artifact_id = result["review_artifact_id"]
         if set(proposal["causal_evidence_refs"]) != {review_artifact_id}:
             raise PatchProposalInputError("v6 proposal causal evidence must bind exactly the review artifact")

@@ -1350,6 +1350,16 @@ class StateStore:
         with self._transaction() as connection:
             connection.execute("INSERT INTO phase_records VALUES(?,?,?)", (run_id, role, self._dump(record)))
 
+    def retained_premise_result(self, run_id, identity):
+        """Only another retained run in this project can supply a cached decision."""
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT p.run_id, p.body FROM phase_records p JOIN runs r ON r.run_id=p.run_id "
+                "WHERE r.project_key=(SELECT project_key FROM runs WHERE run_id=?) AND p.role=? "
+                "ORDER BY p.rowid DESC LIMIT 1", (run_id, "premise-result:" + identity)
+            ).fetchone()
+        return (row[0], json.loads(row[1])) if row else None
+
     def claim_thread(self, batch_id, thread):
         with self._transaction() as connection:
             try:

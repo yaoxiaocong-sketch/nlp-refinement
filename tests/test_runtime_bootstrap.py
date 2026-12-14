@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -27,6 +29,8 @@ def load_module() -> object:
 
 class RuntimeBootstrapTests(unittest.TestCase):
     def setUp(self) -> None:
+        config = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=config))
         self.module = load_module()
         self.wheel_bytes = self.make_wheel("0.9.0")
         self.wheel_sha256 = hashlib.sha256(self.wheel_bytes).hexdigest()
@@ -223,6 +227,23 @@ class RuntimeBootstrapTests(unittest.TestCase):
         self.assertEqual(result["code"], "RELEASE_MANIFEST_HASH_MISMATCH")
         self.assertEqual(commands, [])
 
+    def test_staging_errors_stop_before_pip_and_preserve_verified_stages(self):
+        release = json.dumps(self.release).encode()
+        with tempfile.TemporaryDirectory() as directory:
+            args = dict(plugin_manifest=self.write_plugin_manifest(Path(directory)),
+                        release_manifest_url="https://example.invalid/release.json",
+                        release_manifest_sha256=hashlib.sha256(release).hexdigest(),
+                        download=lambda url, limit: release if url.endswith(".json") else self.wheel_bytes,
+                        run_command=lambda command: self.fail(f"unexpected installer: {command}"))
+            for target, attribute in ((self.module.tempfile, "TemporaryDirectory"), (Path, "write_bytes")):
+                with self.subTest(attribute=attribute), patch.object(
+                    target, attribute, side_effect=OSError(errno.ENOSPC, "No space left")
+                ):
+                    result = self.apply_confirmed_plan(**args)
+                    self.assertEqual((result["status"], result["code"]), ("BLOCKED", "WHEEL_STAGING_FAILED"))
+                    self.assertEqual(result["completed_stages"], ["release-manifest-verified", "wheel-verified"])
+                    self.assertIn("pip", result["next_action"])
+
     def test_apply_installs_only_a_verified_matching_release_then_checks_commands(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -415,7 +436,7 @@ class RuntimeBootstrapTests(unittest.TestCase):
             self.assertCountEqual([c.args[0] for c in identity.call_args_list],
                                   [scripts.resolve() / name for name in self.release["commands"]])
 
-    def test_apply_rejects_a_stale_command_found_earlier_on_path(self) -> None:
+    def test_apply_registers_the_confirmed_pair_even_if_path_selects_a_stale_command(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manifest = self.write_plugin_manifest(root)
@@ -433,11 +454,11 @@ class RuntimeBootstrapTests(unittest.TestCase):
                     plugin_manifest=manifest,
                     download=lambda url, limit: release_bytes if url.endswith(".json") else self.wheel_bytes,
                     run_command=lambda command: None,
-                    script_dir=script_dir,
+                    script_dir=script_dir, read_runtime_identity=self.compatible_identity,
                 )
 
-        self.assertEqual(result["status"], "BLOCKED")
-        self.assertEqual(result["code"], "CLI_PATH_MISMATCH")
+            self.assertEqual(result["status"], "INSTALLED")
+            self.assertEqual(self.module.selected_controller("0.9.0"), script_dir.resolve() / "nlp-refinement-controller")
 
 
 if __name__ == "__main__":

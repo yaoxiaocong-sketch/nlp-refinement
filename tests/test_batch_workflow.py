@@ -29,7 +29,7 @@ def result_for(role, handoff):
         finding = handoff["validated_findings"][0]
         original = handoff["artifact_model_view"]
         return {
-                "schema_version": "proposal-intent/v1",
+                "schema_version": "proposal-intent/v2",
                 "summary": "Human-only proposal.",
                 "no_target_write_attestation": True,
                 "proposals": [{
@@ -50,7 +50,7 @@ def result_for(role, handoff):
         finding_id = draft["proposals"][0]["finding_id"]
         scores = {"coverage": 20, "causal": 20, "scope": 15, "verification": 15, "regression": 10, "evidence": 10, "alternatives": 5, "clarity": 5}
         return {
-                "schema_version": "assessment-judgment/v3",
+                "schema_version": "assessment-judgment/v4",
                 "assessments": [{
                     "finding_id": finding_id, "premise_status": "supported", "scores": scores,
                     "recommendation": "recommend", "reason": "保留核对要求。",
@@ -59,6 +59,8 @@ def result_for(role, handoff):
 
 
 class BatchTests(unittest.TestCase):
+    guide_dir = Path(__file__).resolve().parents[1] / "nlp_refinement/resources"
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -87,7 +89,16 @@ class BatchTests(unittest.TestCase):
             self.assertNotIn("输入从哪里来", json.dumps(p["contract"], ensure_ascii=False))
         else:
             self.assertIsInstance(p["response_shape"]["items"], list)
-            self.assertEqual(instructions, codex_exec.ASSESSOR_INSTRUCTIONS if role == "proposal-assessor" else codex_exec.INSTRUCTIONS)
+            source = self.guide_dir / f"{role}.md"
+            self.assertEqual(instructions.encode(), source.read_bytes())
+            if role == "proposal-assessor":
+                template = p["response_shape"]["items"][0]["result"]
+                self.assertEqual(set(template), {"schema_version", "assessments"})
+                self.assertEqual(template["schema_version"], p["contract"]["output_schema"])
+                self.assertIsInstance(template["assessments"], list)
+                guidance = " ".join(p["contract"]["semantic_requirements"])
+                for requirement in ("who can check", "what to observe", "support or rule out"):
+                    self.assertIn(requirement, guidance)
         rows = []
         for item in p["items"]:
             result = result_for(role, item)
@@ -239,7 +250,8 @@ class BatchTests(unittest.TestCase):
                 self.assertEqual(self.calls, [])
 
     def test_batch_roles_and_reports(self):
-        (self.root / "reviewer.md").write_text("Use this project's replacement role instructions.")
+        for role in batch_workflow.ROLES:
+            (self.root / f"{role}.md").write_text("Use this project's replacement role instructions.")
         original = {p: p.read_bytes() for p in self.root.rglob("*.md")}
         self.assertEqual(self.cli("status")["batches"], [])
         self.assertFalse(self.state.exists())
@@ -257,20 +269,202 @@ class BatchTests(unittest.TestCase):
         self.assertTrue(path.is_file())
         self.assertEqual(len(self.calls), 3)
 
+    def test_supported_finding_without_a_draft_is_visible_and_recoverable(self):
+        self.root = self.root / "first"
+        original = b"Request approval before release.\n"
+        (self.root / "AGENTS.md").write_bytes(original)
+        def judgments(role, rows):
+            if role == "reviewer":
+                rows[0]["result"]["findings"][0]["statement"] = "发布需要审批但没有指定审批人。"
+            if role == "proposer":
+                rows[0]["result"]["proposals"] = [{
+                    "finding_id": "F-001", "outcome": "insufficient-evidence",
+                    "missing_evidence": "缺少负责审批的角色。", "drafting_impact": "无法指定应向谁申请。",
+                }]
+            if role == "proposal-assessor":
+                rows[0]["result"]["assessments"] = [{
+                    "finding_id": "F-001", "premise_status": "supported", "reason": "手册要求审批但未指定审批人。",
+                    "drafting_status": "insufficient-evidence", "drafting_reason": "指定审批人需要维护者确认权限。",
+                }]
+        self.before_return = judgments
+        result = self.cli("start", "--output", "tui-final")
+        self.assertEqual(result["workflow_status"], "COMPLETE")
+        self.assertEqual(result["review_counts"], {"reviewed_files": 1, "findings": 1, "proposals": 0})
+        finding, = result["artifact_summaries"][0]["findings"]
+        self.assertIsNone(finding["proposal"])
+        self.assertIsNone(finding["suggested_edit"])
+        self.assertIsNone(result["artifact_summaries"][0]["proposal"]["artifact_id"])
+        run_id = result["artifact_summaries"][0]["run_id"]
+        decision = result["last_event"]["payload"]["assessment_decisions_by_run"][run_id]["F-001"]
+        self.assertEqual(decision["decision_source"], "assessor")
+        self.assertEqual(decision["drafting_status"], "insufficient-evidence")
+        self.assertNotIn("final_recommendation", decision)
+        self.assertEqual(finding["no_draft"]["drafting_status"], "insufficient-evidence")
+        self.assertEqual(result["report_roles"], ["review", "proposal", "assessment"])
+        for role, phrase in (("proposal", "缺少负责审批的角色"), ("assessment", "需要维护者确认权限")):
+            report = Path(result["reports"][role]["path"])
+            self.assertIn(phrase, report.read_text())
+            self.assertNotIn("```diff", report.read_text())
+        self.assertEqual(self.cli("status", result["batch_id"])["batches"][0]["artifact_summaries"],
+                         result["artifact_summaries"])
+        self.assertEqual(self.cli("reports", result["batch_id"])["review_counts"], result["review_counts"])
+        self.assertEqual((self.root / "AGENTS.md").read_bytes(), original)
+
+    def test_mixed_edits_and_no_draft_disagreement_bind_to_the_right_finding(self):
+        self.root = self.root / "first"
+        (self.root / "AGENTS.md").write_text("Verify the release.\nName the approver.\n")
+        def judgments(role, rows):
+            result = rows[0]["result"]
+            if role == "reviewer":
+                first = result["findings"][0]
+                first["evidence"] = "Verify the release."
+                result["findings"].append(dict(first, invariant_id="I-APPROVER", evidence="Name the approver.",
+                                               statement="Approval role unclear."))
+            elif role == "proposer":
+                edit = result["proposals"][0]
+                edit.update(exact_old_text="Verify the release.", replacement_text="Verify the signed release.")
+                result["proposals"].append(dict(finding_id="F-002", outcome="insufficient-evidence",
+                                                missing_evidence="审批角色未知", drafting_impact="无法填入角色名"))
+            else:
+                result["assessments"].insert(0, dict(finding_id="F-002", premise_status="supported",
+                    reason="确有指令缺口", drafting_status="draftable", drafting_reason="已有引用可指向任命清单"))
+        self.before_return = judgments
+        view = self.cli("start", "--output", "tui-final")
+        self.assertEqual(view["workflow_status"], "COMPLETE")
+        self.assertEqual(view["review_counts"], dict(reviewed_files=1, findings=2, proposals=1))
+        items = {f["finding_id"]: f for f in view["artifact_summaries"][0]["findings"]}
+        self.assertEqual(items["F-001"]["proposal"]["assessment_recommendation"], "recommend")
+        self.assertNotIn("no_draft", items["F-001"])
+        self.assertIsNone(items["F-002"]["proposal"])
+        self.assertEqual(items["F-002"]["no_draft"]["drafting_status"], "draftable")
+        self.assertEqual(self.calls, [("reviewer", 1), ("proposer", 1), ("proposal-assessor", 1)])
+
+    def test_no_draft_unresolved_and_contradicted_have_distinct_public_results(self):
+        def judgments(role, rows):
+            if role == "proposer":
+                for row in rows:
+                    row["result"]["proposals"] = [dict(finding_id="F-001", outcome="insufficient-evidence",
+                        missing_evidence="缺少运行记录", drafting_impact="无法决定恢复方式")]
+            elif role == "proposal-assessor":
+                pending, excluded = rows
+                pending["result"]["assessments"] = [dict(finding_id="F-001", premise_status="unresolved",
+                    fact_to_verify="请核查当次记录。", drafting_status="insufficient-evidence", drafting_reason="缺少结果")]
+                excluded["result"]["assessments"] = [dict(finding_id="F-001", premise_status="contradicted",
+                    contradicting_evidence="同一记录明确写着已核查。", drafting_status="not-applicable", drafting_reason="原主张已排除")]
+        self.before_return = judgments
+        view = self.cli("start")
+        self.assertEqual(view["workflow_status"], "COMPLETE")
+        self.assertEqual(view["review_counts"], dict(reviewed_files=3, findings=0, proposals=0))
+        pending, = view["pending_verification"]
+        self.assertEqual(pending["fact_to_verify"], "请核查当次记录。")
+        self.assertEqual(pending["no_draft"]["drafting_reason"], "缺少结果")
+        report = Path(view["reports"]["assessment"]["path"]).read_text()
+        self.assertIn("同一记录明确写着已核查。", report)
+        self.assertIn("原发现已排除，无需起草", report)
+
+    def test_no_draft_supplementary_assessment_and_cache_use_the_exact_explanation(self):
+        self.root = self.root.parent / "manifest-project"
+        manifest = self.root / ".codex-plugin/plugin.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('{"name":"sample"}\n')
+        calls = []
+        impact = "没有名称无法写出引用。"
+        def judgment(role, rows):
+            result = rows[0]["result"]
+            if role == "reviewer":
+                result["findings"][0]["statement"] = "清单缺少 name。"
+            elif role == "proposer":
+                result["proposals"] = [dict(finding_id="F-001", outcome="insufficient-evidence",
+                    missing_evidence="缺少名称", drafting_impact=impact)]
+            else:
+                result["assessments"] = [dict(finding_id="F-001", premise_status="unresolved",
+                    fact_to_verify="name 是否存在？", fact_check=dict(kind="json-key", key="name"),
+                    drafting_status="insufficient-evidence", drafting_reason="是否要添加此键尚未确认。")]
+        self.before_return = judgment
+        initial = self.turn
+        def transport(prompt, **kwargs):
+            packet = json.loads(prompt)
+            if packet["role"] != "premise-reassessment":
+                return initial(prompt, **kwargs)
+            (ref, body), = packet["items"].items()
+            self.assertTrue(body["observation"]["present"])
+            self.assertEqual(body["draft"]["drafting_impact"], impact)
+            calls.append(impact)
+            row = dict(finding_id=body["draft"]["finding_id"], premise_status="contradicted",
+                       contradicting_evidence="顶层已有 name。", drafting_status="not-applicable",
+                       drafting_reason="该项发现已由当前快照排除。")
+            return codex_exec.Final(f"check-{len(calls)}", json.dumps({"items": {ref: row}}).encode())
+        self.turn = transport
+        for expected in ("reassessed", "reused", "reassessed"):
+            if len(calls) == 1 and expected == "reassessed":
+                impact = "需要具体名称才能决定如何填写。"
+            view = self.cli("start")
+            self.assertEqual(view["review_counts"], dict(reviewed_files=1, findings=0, proposals=0))
+            self.assertEqual(view["pending_verification"], [])
+            member, = view["artifact_summaries"]
+            check = StateStore(self.state / "state.db").phase_record(member["run_id"], "premise-verification")["F-001"]
+            self.assertEqual(check["method"], expected)
+        self.assertEqual(len(calls), 2)
+
+    def test_invalid_no_draft_outcomes_reject_entire_phase_and_resume(self):
+        no_draft = dict(outcome="insufficient-evidence", finding_id="F-001",
+                        missing_evidence="缺审批角色", drafting_impact="无法指明负责人")
+        valid = dict(finding_id="F-001", premise_status="supported", reason="未指定负责人",
+                     drafting_status="insufficient-evidence", drafting_reason="缺少任命记录")
+        for phase, invalid in (
+            ("proposer", []), ("proposer", [no_draft, no_draft]),
+            ("proposer", [dict(no_draft, missing_evidence=" ")]),
+            ("proposer", [dict(no_draft, exact_old_text="text")]),
+            ("proposal-assessor", []), ("proposal-assessor", [valid, valid]),
+            ("proposal-assessor", [dict(valid, recommendation="recommend")]),
+            ("proposal-assessor", [dict(valid, drafting_status="not-applicable")]),
+            ("proposal-assessor", [dict(valid, drafting_reason=" ")]),
+        ):
+            with self.subTest(phase=phase, invalid=invalid), tempfile.TemporaryDirectory() as state:
+                self.state = Path(state)
+                self.calls.clear()
+                corrupt = True
+                def judgment(role, rows):
+                    if role == "reviewer":
+                        return
+                    field = "proposals" if role == "proposer" else "assessments"
+                    for row in rows:
+                        row["result"][field] = [no_draft if role == "proposer" else valid]
+                    if corrupt and role == phase:
+                        rows[-1]["result"][field] = invalid
+                self.before_return = judgment
+                failed = self.cli("start", expected=2)
+                for field in ("missing_evidence", "drafting_reason"):
+                    if invalid and invalid[0].get(field) == " ":
+                        self.assertEqual(failed["diagnostic"], "no-draft-reason-incomplete")
+                        self.assertTrue(failed["diagnostic_detail"]["field"].endswith("." + field))
+                self.assertEqual(failed["review_counts"]["proposals"], 0)
+                self.assertEqual(failed["report_roles"], ["review"] if phase == "proposer" else ["review", "proposal"])
+                corrupt = False
+                done = self.cli("resume", failed["batch_id"])
+                self.assertEqual(done["workflow_status"], "COMPLETE")
+                self.assertEqual(done["review_counts"], dict(reviewed_files=3, findings=2, proposals=0))
+                self.assertEqual(self.calls.count(("reviewer", 3)), 1)
+                self.assertEqual(self.calls.count(("proposer", 2)), 2 if phase == "proposer" else 1)
+
     def test_unreadable_guide_stops_before_dispatch_and_records_the_reason(self):
         resources = self.state.parent / "incomplete-package"
         resources.mkdir()
-        for i, content in enumerate((None, b" \n", b"\xff")):
-            with self.subTest(content=content):
-                self.state = self.state.parent / f"state-{i}"
-                if content is not None:
-                    (resources / "reviewer.md").write_bytes(content)
-                with patch.object(codex_exec.resources, "files", return_value=resources):
-                    failed = self.cli("start", expected=2)
-                self.assertEqual(self.calls, [])
-                history = self.cli("status", failed["batch_id"])["batches"][0]
-                self.assertEqual(history["diagnostic"], "reviewer-guide-unavailable")
-                self.assertEqual(history["reports"], {})
+        for index, role in enumerate(batch_workflow.ROLES):
+            guide = resources / f"{role}.md"
+            for i, content in enumerate((None, b" \n", b"\xff")):
+                with self.subTest(role=role, content=content):
+                    self.calls.clear()
+                    self.state = self.state.parent / f"state-{role}-{i}"
+                    if content is not None:
+                        guide.write_bytes(content)
+                    with patch.object(codex_exec.resources, "files", return_value=resources):
+                        failed = self.cli("start", expected=2)
+                    self.assertEqual([r for r, _ in self.calls], list(batch_workflow.ROLES[:index]))
+                    history = self.cli("status", failed["batch_id"])["batches"][0]
+                    self.assertEqual(history["diagnostic"], f"{role}-guide-unavailable")
+                    self.assertEqual(history["report_roles"], ["review", "proposal"][:index])
+            guide.write_text(codex_exec.role_instructions(role), encoding="utf-8")
 
     def test_clean_review_only_exports_review_and_ignores_legacy_report_files(self):
         for artifact in self.root.rglob("AGENTS.md"):
@@ -391,6 +585,11 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(receipt["output_sha256"], codex_exec.digest(outputs[0]))
         self.assertEqual(receipt["packet_version"], "batch-exec/v4")
         self.assertEqual(receipt["instructions_sha256"], codex_exec.digest(codex_exec.reviewer_instructions().encode()))
+        for event in events:
+            if event["event_type"] == "phase-accepted":
+                accepted = event["payload"]
+                guide = Path(__file__).resolve().parents[1] / "nlp_refinement/resources" / (accepted["role"] + ".md")
+                self.assertEqual(accepted["instructions_sha256"], codex_exec.digest(guide.read_bytes()))
         for ref, judgment in json.loads(outputs[0])["items"].items():
             for finding in judgment["findings"]:
                 self.assertNotIn("fingerprint", finding)
@@ -489,14 +688,15 @@ class BatchTests(unittest.TestCase):
         self.before_return = assess
         result = self.cli("start")
         self.assertEqual(result["workflow_status"], "COMPLETE")
-        self.assertEqual(result["review_counts"]["proposals"], 2)
+        self.assertEqual(result["review_counts"], {"reviewed_files": 3, "findings": 1, "proposals": 1})
         history = self.cli("status", result["batch_id"])["batches"][0]
         self.assertEqual(history["artifact_summaries"], result["artifact_summaries"])
         findings = [f for member in history["artifact_summaries"] for f in member["findings"]]
-        self.assertCountEqual([f["proposal"]["assessment_recommendation"] for f in findings],
-                              ["recommend", "needs-user-decision"])
-        deferred = next(f for f in findings if f["proposal"]["assessment_recommendation"] == "needs-user-decision")
-        self.assertEqual(deferred["assessment_reason"], question)
+        self.assertEqual([f["proposal"]["assessment_recommendation"] for f in findings], ["recommend"])
+        deferred, = history["pending_verification"]
+        self.assertEqual(deferred["fact_to_verify"], question)
+        self.assertEqual(deferred["finding_id"], "F-001")
+        self.assertNotEqual(deferred["relative_path"], next(m["relative_path"] for m in history["artifact_summaries"] if m["findings"]))
         receipts = result["last_event"]["payload"]["assessment_decisions_by_run"]
         self.assertIn({"premise_status": "unresolved", "decision_source": "root",
                        "model_recommendation": "recommend", "final_recommendation": "needs-user-decision"},
@@ -523,6 +723,216 @@ class BatchTests(unittest.TestCase):
                 with self.assertRaises((WorkflowValidationError, PatchProposalInputError)) as rejected:
                     bind_assessment_judgment(wire, handoff, "assessor")
                 self.assertEqual(rejected.exception.diagnostic_code, error)
+
+    def test_automatic_verification_resolves_reuses_and_invalidates_snapshot_evidence(self):
+        manifest = self.root / ".codex-plugin/plugin.json"
+        manifest.parent.mkdir()
+        manifest.write_text('{"name":"sample"}\n')
+        regular_turn = self.turn
+        observed = []
+        draft_revision = 1
+
+        def provisional(role, rows):
+            if role == "proposer":
+                rows[0]["result"]["proposals"][0]["rationale"] = f"修改建议版本 {draft_revision}。"
+            if role == "proposal-assessor":
+                item = rows[0]["result"]["assessments"][0]
+                item.pop("reason")
+                item.pop("recommendation")
+                item.update(premise_status="unresolved", fact_to_verify="清单是否缺少 name？",
+                            fact_check={"kind": "json-key", "key": "name"})
+        self.before_return = provisional
+
+        def assess(prompt, **kwargs):
+            packet = json.loads(prompt)
+            if packet["role"] != "premise-reassessment":
+                return regular_turn(prompt, **kwargs)
+            self.calls.append(("premise-reassessment", len(packet["items"])))
+            (ref, data), = packet["items"].items()
+            observed.append(data["observation"]["present"])
+            item = result_for("proposal-assessor", {"proposal_draft": {"proposals": [data["draft"]]}})["assessments"][0]
+            if observed[-1]:
+                item.pop("reason")
+                item.pop("recommendation")
+                item.update(premise_status="contradicted", contradicting_evidence="快照含有 name。")
+            value = {"items": {ref: item}}
+            return codex_exec.Final(f"check-{len(self.calls)}", json.dumps(value).encode())
+        self.turn = assess
+        for iteration, contents in enumerate(('{"name":"sample"}\n', '{"name":"sample"}\n', '{}\n', '{}\n')):
+            draft_revision = iteration
+            manifest.write_text(contents)
+            started = self.cli("start", "--output", "tui-final")
+            expected = 2 if iteration < 2 else 3
+            self.assertEqual(started["review_counts"], {"reviewed_files": 4, "findings": expected, "proposals": expected})
+            self.assertEqual(started["pending_verification"], [])
+            hist = self.cli("status", started["batch_id"])["batches"][0]
+            self.assertEqual(hist["review_counts"], started["review_counts"])
+            exported = self.cli("reports", started["batch_id"])
+            report = Path(exported["reports"]["assessment"]["path"]).read_text()
+            self.assertIn("自动核实", report)
+            self.assertIn("json-key", report)
+            self.assertEqual(manifest.read_text(), contents)
+        self.assertEqual(observed, [True, False, False])
+        # An identical snapshot in a distinct project does not inherit the verdict.
+        other = self.root.parent / "other-project"
+        destination = other / ".codex-plugin/plugin.json"
+        destination.parent.mkdir(parents=True)
+        destination.write_text('{"name":"sample"}\n')
+        self.root = other
+        other_result = self.cli("start")
+        self.assertEqual(other_result["review_counts"]["findings"], 0)
+        self.assertEqual(observed, [True, False, False, True])
+        # Changing only the deployed assessor guide must invalidate its prior verdict.
+        from shutil import copytree
+        self.guide_dir = copytree(self.guide_dir, other.parent / "updated-resources")
+        guide = self.guide_dir / "proposal-assessor.md"
+        guide.write_bytes(guide.read_bytes() + "\n再次核对适用条件。\n".encode())
+        with patch.object(codex_exec.resources, "files", return_value=self.guide_dir):
+            updated = self.cli("start")
+            repeated = self.cli("start")
+        self.assertEqual(observed, [True, False, False, True, True])
+        self.assertEqual(updated["review_counts"], repeated["review_counts"])
+        ledger = StateStore(self.state / "state.db")
+        events = ledger.list_batch_events(updated["batch_id"])
+        receipts = [e["payload"]["instructions_sha256"] for e in events if
+                    e["event_type"] == "premise-check-final" or
+                    (e["event_type"] == "phase-accepted" and e["payload"]["role"] == "proposal-assessor")]
+        self.assertEqual(receipts, [codex_exec.digest(guide.read_bytes())] * 2)
+
+    def verification_fixture(self, request, answer, *, question="需要核对哪个条件？"):
+        original = self.turn
+
+        def provisional(role, rows):
+            if role == "proposal-assessor":
+                for row in rows:
+                    item = row["result"]["assessments"][0]
+                    item.pop("reason")
+                    item.pop("recommendation")
+                    item.update(premise_status="unresolved", fact_to_verify=question)
+                    if request is not None:
+                        item["fact_check"] = request
+        self.before_return = provisional
+
+        def turn(prompt, **kwargs):
+            packet = json.loads(prompt)
+            if packet["role"] != "premise-reassessment":
+                return original(prompt, **kwargs)
+            self.assertEqual(kwargs["instructions"], codex_exec.role_instructions("proposal-assessor"))
+            self.calls.append((packet["role"], len(packet["items"])))
+            result = {}
+            for ref, data in packet["items"].items():
+                item = result_for("proposal-assessor", {"proposal_draft": {"proposals": [data["draft"]]}})["assessments"][0]
+                result[ref] = answer(data, item)
+            return codex_exec.Final(f"reassessment-{len(self.calls)}", json.dumps({"items": result}).encode())
+        self.turn = turn
+
+    def test_preview_order_is_static_and_a_changed_or_unavailable_source_keeps_a_question(self):
+        from shutil import copyfile
+        repo = Path(__file__).resolve().parents[1]
+        skill = self.root / ".agents/skills/nlp-refine-setup/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        copyfile(repo / skill.relative_to(self.root), skill)
+        for asset in self.root.rglob("AGENTS.md"):
+            asset.write_text("clean\n")
+        (self.root / "scripts").mkdir()
+        scripts = [self.root / "scripts" / ("nlp_refinement_runtime_" + name + ".py") for name in ("setup", "bootstrap")]
+        for script in scripts:
+            copyfile(repo / "scripts" / script.name, script)
+        mutation = False
+        expected_order = ["--version", "runtime-identity"]
+        def answer(data, item):
+            observation = data["observation"]
+            self.assertEqual(observation["kind"], "setup-preview-order")
+            self.assertIn("not an execution", observation["scope"])
+            control = [s["check"] for s in observation["ordered_short_circuit_checks"] if s["program"] == "controller"]
+            self.assertEqual(control, expected_order)
+            self.assertNotIn("subprocess.run(", json.dumps(observation))
+            if mutation:
+                scripts[0].write_text("# changed during verification\n")
+            return dict(item, recommendation="not-recommended", reason="调用顺序已查明，草稿却没有说明信任策略。")
+        self.verification_fixture({"kind": "setup-preview-order"}, answer)
+        first = self.cli("start", "--output", "tui-final")
+        finding, = [f for member in first["artifact_summaries"] for f in member["findings"]]
+        self.assertEqual(finding["proposal"]["assessment_recommendation"], "not-recommended")
+        self.assertEqual(finding["assessment_premise_status"], "supported")
+        import ast
+        tree = ast.parse(scripts[0].read_text())
+        method, = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_runtime_matches"]
+        expression, = [n for n in ast.walk(method) if isinstance(n, ast.BoolOp)]
+        expression.values[:2] = reversed(expression.values[:2])
+        scripts[0].write_text(ast.unparse(tree))
+        expected_order.reverse()
+        self.assertEqual(self.cli("start")["review_counts"]["findings"], 1)
+        mutation = True
+        scripts[0].write_text(scripts[0].read_text() + "\n")
+        stale = self.cli("start")
+        self.assertEqual(stale["review_counts"]["findings"], 0)
+        self.assertEqual(len(stale["pending_verification"]), 1)
+        self.assertIn("source-changed", Path(stale["reports"]["assessment"]["path"]).read_text())
+        scripts[0].write_text((repo / "scripts" / scripts[0].name).read_text().replace(
+            "    if not paths:", "    unexpected_early_probe()\n    if not paths:"))
+        before = self.calls.count(("premise-reassessment", 1))
+        self.assertEqual(len(self.cli("start")["pending_verification"]), 1)
+        self.assertEqual(self.calls.count(("premise-reassessment", 1)), before)
+        external = self.root.parent / "external.py"
+        scripts[0].rename(external)
+        scripts[0].symlink_to(external)
+        before = self.calls.count(("premise-reassessment", 1))
+        unavailable = self.cli("start")
+        self.assertEqual(len(unavailable["pending_verification"]), 1)
+        self.assertEqual(before, self.calls.count(("premise-reassessment", 1)))
+        historical = self.cli("status", first["batch_id"])["batches"][0]
+        self.assertEqual(historical["artifact_summaries"], first["artifact_summaries"])
+
+    def test_review_group_observation_requires_valid_independent_reassessment_and_resumes(self):
+        invalid = True
+        def answer(data, item):
+            self.assertEqual(data["observation"]["group_sizes"], [3])
+            self.assertEqual(data["observation"]["owner_group_size"], 3)
+            if invalid:
+                return dict(item, finding_id="F-999")
+            item.pop("reason")
+            item.pop("recommendation")
+            return dict(item, premise_status="unresolved", fact_to_verify="已核对本批分组，仍缺另一窗口的运行记录。")
+        self.verification_fixture({"kind": "review-groups"}, answer)
+        failed = self.cli("start", expected=2)
+        self.assertEqual(failed["diagnostic"], "verification-binding-invalid")
+        self.assertEqual(failed["report_roles"], ["review", "proposal"])
+        self.assertEqual(failed["review_counts"]["proposals"], 0)
+        invalid = False
+        resumed = self.cli("resume", failed["batch_id"], "--output", "tui-final")
+        self.assertEqual(resumed["workflow_status"], "COMPLETE")
+        self.assertEqual(resumed["review_counts"], {"reviewed_files": 3, "findings": 0, "proposals": 0})
+        self.assertEqual(len(resumed["pending_verification"]), 2)
+        self.assertTrue(all("另一窗口" in f["fact_to_verify"] for f in resumed["pending_verification"]))
+        self.assertEqual(self.calls.count(("reviewer", 3)), 1)
+        self.assertEqual(self.calls.count(("proposer", 2)), 1)
+        self.assertNotIn("# reviewed", Path(resumed["reports"]["proposal"]["path"]).read_text())
+
+    def test_unknown_fact_check_is_rejected_before_any_supplementary_dispatch(self):
+        self.verification_fixture({"kind": "shell", "command": "dummy"}, lambda *args: self.fail("unexpected call"))
+        failed = self.cli("start", expected=2)
+        self.assertEqual(failed["diagnostic"], "invalid-fact-check")
+        self.assertEqual(failed["review_counts"]["proposals"], 0)
+        self.assertFalse(any(role == "premise-reassessment" for role, _ in self.calls))
+
+    def test_supplementary_assessment_cannot_reuse_context_or_bypass_score_threshold(self):
+        self.verification_fixture({"kind": "review-groups"},
+                                  lambda data, item: dict(item, scores=dict(item["scores"], evidence=0)))
+        transport = self.turn
+        def repeated(prompt, **kwargs):
+            final = transport(prompt, **kwargs)
+            if json.loads(prompt)["role"] == "premise-reassessment":
+                return codex_exec.Final("thread-3", final.output)
+            return final
+        self.turn = repeated
+        first = self.cli("start", expected=2)
+        self.assertEqual(first["diagnostic"], "thread-reused")
+        self.turn = transport
+        second = self.cli("resume", first["batch_id"], expected=2)
+        self.assertEqual(second["diagnostic"], "assessment-recommendation-below-threshold")
+        self.assertEqual(second["review_counts"]["proposals"], 0)
+        self.assertEqual(second["report_roles"], ["review", "proposal"])
 
     def test_new_roles_reject_forged_metadata_invalid_scores_and_low_recommendations(self):
         cases = [
@@ -642,7 +1052,7 @@ class BatchTests(unittest.TestCase):
                 self.assertEqual(len(packet["documents"]), 2)
                 self.assertTrue(output_schema)
                 return codex_exec.Final("cross-thread", json.dumps({"verdict": "confirmed",
-                    "reason": "同一入口要求两种命令。", "edit_assumption": "以第二份说明的 plan 为准。"}).encode())
+                    "reason": "同一入口要求两种命令。", "gap": None, "edit_assumption": "以第二份说明的 plan 为准。"}).encode())
             if packet["role"] == "reviewer":
                 slots = {}
                 by_path = {v["artifact_relative_path"]: v for v in packet["items"]}
@@ -673,12 +1083,158 @@ class BatchTests(unittest.TestCase):
         history, = self.cli("status", done["batch_id"])["batches"]
         summary = next(s for s in history["artifact_summaries"] if s["findings"])
         finding, = summary["findings"]
+        self.assertEqual(finding["heading_prefix"], "第 1 项 · P1 · 跨文件 · F-001")
         self.assertEqual(len(finding["evidence_sources"]), 2)
         self.assertIn("以第二份说明的 plan 为准。", finding["proposal"]["rationale"])
         check, = summary["cross_file_checks"]
         self.assertEqual(check["verdict"], "confirmed")
         self.assertEqual(check["sources"], finding["evidence_sources"])
         self.assertEqual(target.read_text(), "Preview v1 invokes apply.\n")
+
+    def setup_cross_gap(self, *, include_script=True, decision="confirmed", mutate=False):
+        from shutil import copyfile
+        owner = ".agents/skills/nlp-refine-setup/SKILL.md"
+        peer = ".agents/skills/nlp-review-propose/SKILL.md"
+        for path, text in [(owner, "Run again without the location in the same window."),
+                           (peer, "On ask-for-installation-path ask for the directory.")]:
+            target = self.root / path
+            target.parent.mkdir(parents=True)
+            target.write_text(text + "\n")
+        diagnostic = self.root / "scripts/nlp_refinement_runtime_diagnose.py"
+        diagnostic.parent.mkdir()
+        helper = diagnostic.with_name("nlp_refinement_runtime_bootstrap.py")
+        copyfile(self.guide_dir.parents[1] / "scripts" / helper.name, helper)
+        if include_script:
+            copyfile(self.guide_dir.parents[1] / "scripts" / diagnostic.name, diagnostic)
+        original = self.turn
+        supplemental = []
+        def turn(prompt, **kwargs):
+            packet = json.loads(prompt)
+            role = packet["role"]
+            if role == "reviewer":
+                by_path = {i["artifact_relative_path"]: i for i in packet["items"]}
+                slots = {}
+                for path, item in by_path.items():
+                    row = result_for(role, item)
+                    if path == owner:
+                        row["findings"][0].update(statement="同一窗口可能再次索取目录。",
+                            supporting_quotes=[{"member_ref": by_path[peer]["member_ref"],
+                                                "quote": by_path[peer]["artifact_model_view"]}])
+                    else:
+                        row["findings"] = []
+                    slots[item["member_ref"]] = row
+                return codex_exec.Final(packet["attempt"], json.dumps({"items": slots}).encode())
+            if role != "cross-file-reviewer":
+                return original(prompt, **kwargs)
+            gap = {"kind": "diagnostic-lookup", "question": "无默认程序会给哪项动作？",
+                   "supports": "再次索取", "rules_out": "使用原安装"}
+            verdict = "insufficient"
+            thread = "cross-first"
+            if "observation" in packet:
+                supplemental.append(packet["observation"])
+                verdict = decision
+                thread = "cross-supplemental"
+                if mutate:
+                    diagnostic.write_text("# replaced\n")
+            result = {"verdict": verdict, "reason": "已核对交接条件。", "gap": gap if verdict == "insufficient" else None,
+                      "edit_assumption": "假设以已确认安装为准。" if verdict == "confirmed" else ""}
+            return codex_exec.Final(thread, json.dumps(result).encode())
+        self.turn = turn
+        return owner, diagnostic, supplemental
+
+    def test_new_diagnostic_evidence_reaches_assessed_proposal_once(self):
+        owner, diagnostic, extra = self.setup_cross_gap()
+        view = self.cli("start", "--output", "tui-final")
+        self.assertEqual((view["workflow_status"], view["review_counts"]["proposals"]), ("COMPLETE", 1))
+        summary = next(m for m in view["artifact_summaries"] if m["relative_path"] == owner)
+        check, = summary["cross_file_checks"]
+        self.assertEqual(check["initial_verdict"]["verdict"], "insufficient")
+        self.assertEqual(check["verdict"], "confirmed")
+        self.assertEqual(check["observation"], extra[0])
+        self.assertEqual(summary["findings"][0]["verification_observation"], extra[0])
+        report = Path(view["reports"]["review"]["path"]).read_text()
+        self.assertIn("初判时缺少的事实", report)
+        self.assertIn("ask-for-installation-path", report)
+        self.assertEqual(self.cli("status", view["batch_id"])["batches"][0]["artifact_summaries"], view["artifact_summaries"])
+        self.assertEqual(len(extra), 1)
+
+    def test_contrary_supplement_prevents_downstream_dispatch(self):
+        _, _, extra = self.setup_cross_gap(decision="compatible")
+        view = self.cli("start")
+        self.assertEqual((len(extra), view["review_counts"]["findings"], view["report_roles"]), (1, 0, ["review"]))
+        self.assertIn("compatible", Path(view["reports"]["review"]["path"]).read_text())
+        self.assertNotIn("proposer", [role for role, count in self.calls])
+
+    def test_changed_diagnostic_during_cross_recheck_blocks_the_batch(self):
+        _, _, extra = self.setup_cross_gap(mutate=True)
+        view = self.cli("start")
+        self.assertEqual(len(extra), 1)
+        self.assertEqual(view["workflow_status"], "PARTIAL")
+        self.assertEqual(view["review_counts"]["proposals"], 0)
+
+    def test_later_evidence_creates_one_linked_followup_preserving_history(self):
+        owner, diagnostic, extra = self.setup_cross_gap(include_script=False)
+        view = self.cli("start")
+        batch = view["batch_id"]
+        self.assertEqual(view["review_counts"]["findings"], 0)
+        pending, = view["cross_file_coverage"]["unresolved_candidates"]
+        self.assertEqual(pending["gap"]["supports"], "再次索取")
+        self.assertEqual(self.cli("start", "--recheck", batch)["disposition"], "NO_NEW_EVIDENCE")
+        from shutil import copyfile
+        copyfile(self.guide_dir.parents[1] / "scripts" / diagnostic.name, diagnostic)
+        second = self.cli("start", "--recheck", batch)
+        self.assertNotEqual(batch, second["batch_id"])
+        self.assertEqual(second["recheck"]["original_batch"], batch)
+        self.assertEqual(second["review_counts"], {"reviewed_files": 1, "findings": 1, "proposals": 1})
+        self.assertEqual(len(extra), 1)
+        again = self.cli("start", "--recheck", batch)
+        self.assertEqual(again, {"disposition": "ALREADY_RECHECKED", "batch_id": second["batch_id"]})
+        self.assertEqual(self.cli("status", batch)["batches"][0]["artifact_summaries"], view["artifact_summaries"])
+        (self.root / owner).write_text("changed document")
+        self.assertEqual(self.cli("start", "--recheck", batch)["disposition"], "CANDIDATE_SNAPSHOT_CHANGED")
+
+    def test_interrupted_followup_returns_its_id_and_resumes_without_new_review(self):
+        _, diagnostic, extra = self.setup_cross_gap(include_script=False)
+        batch = self.cli("start")["batch_id"]
+        from shutil import copyfile
+        copyfile(self.guide_dir.parents[1] / "scripts" / diagnostic.name, diagnostic)
+        completed_turn = self.turn
+        def interrupted(prompt, **kwargs):
+            if json.loads(prompt)["role"] == "proposer":
+                raise codex_exec.TurnError("codex-exit-1")
+            return completed_turn(prompt, **kwargs)
+        self.turn = interrupted
+        first = self.cli("start", "--recheck", batch, expected=2)
+        self.assertEqual(first["workflow_status"], "PARTIAL")
+        self.turn = completed_turn
+        self.assertEqual(self.cli("start", "--recheck", batch),
+                         {"disposition": "RESUME_REQUIRED", "batch_id": first["batch_id"]})
+        resumed = self.cli("resume", first["batch_id"])
+        self.assertEqual((resumed["workflow_status"], resumed["review_counts"]["proposals"]), ("COMPLETE", 1))
+        self.assertEqual(len(extra), 1)
+
+    def test_owner_receipt_requires_matching_documents_and_script(self):
+        owner, diagnostic, extra = self.setup_cross_gap(include_script=False)
+        diagnostic.write_text("# unrecognized controlled diagnostic\n")
+        view = self.cli("start")
+        member = next(m for m in view["artifact_summaries"] if m["relative_path"] == owner)
+        check, = member["cross_file_checks"]
+        hashes = {q["relative_path"]: q["snapshot_hash"] for q in check["sources"]}
+        script_path = str(diagnostic.relative_to(self.root))
+        hashes[script_path] = "0" * 64
+        record = {"schema": "cross-observation/v1", "batch_id": view["batch_id"],
+                  "candidate_fingerprint": check["candidate_fingerprint"], "source_snapshots": hashes,
+                  "conditions": "无默认程序", "observed": "返回 ask-for-installation-path"}
+        receipt = self.root.parent / "observed.json"
+        receipt.write_text(json.dumps(record))
+        args = ("start", "--recheck", view["batch_id"], "--evidence", str(receipt))
+        self.assertIn("MISMATCH", self.cli(*args, expected=2)["disposition"])
+        hashes[script_path] = codex_exec.digest(diagnostic.read_bytes())
+        receipt.write_text(json.dumps(record))
+        second = self.cli(*args)
+        self.assertEqual(second["review_counts"]["proposals"], 1)
+        self.assertIn("owner-attested", extra[0]["scope"])
+        self.assertEqual(self.cli(*args)["batch_id"], second["batch_id"])
 
     def relation_turn(self, *, verdict="confirmed", wrong_ref=False, stale_during=None,
                       local=False, bad_verdict=False):
@@ -712,6 +1268,7 @@ class BatchTests(unittest.TestCase):
             if role == "cross-file-reviewer":
                 self.assertEqual(len(packet["documents"]), 3)
                 data = {"verdict": verdict, "reason": "已对照适用范围和中转规则。",
+                        "gap": {"kind": "other", "question": "有没有中转？", "supports": "没有", "rules_out": "有"} if verdict == "insufficient" else None,
                         "edit_assumption": "假设以入口契约为准。" if verdict == "confirmed" else ""}
                 if bad_verdict:
                     del data["reason"]
@@ -836,6 +1393,36 @@ class BatchTests(unittest.TestCase):
         self.assertTrue(coverage["split_across_groups"])
         self.assertEqual([len(g) for g in coverage["accepted_review_groups"]], [2, 1])
         self.assertEqual(coverage, self.cli("status", done["batch_id"])["batches"][0]["cross_file_coverage"])
+
+    def test_zero_finding_summary_has_a_separate_notice_only_when_split(self):
+        for file in self.root.rglob("AGENTS.md"):
+            file.write_text("clean\n")
+        for split in (False, True):
+            with self.subTest(split=split):
+                self.state = self.state.parent / str(split)
+                limit = self.review_packet_limit(2) if split else codex_exec.INPUT_CHAR_LIMIT
+                with patch.object(codex_exec, "INPUT_CHAR_LIMIT", limit):
+                    started = self.cli("start", "--output", "tui-final")
+                historical, = self.cli("status", started["batch_id"])["batches"]
+                for view in (started, historical):
+                    self.assertEqual(view["review_counts"], {"reviewed_files": 3, "findings": 0, "proposals": 0})
+                    self.assertEqual(view["cross_file_coverage"]["notice"],
+                                     "已审文件分成 2 组。不同组的文件没有放在一起比较。" if split else None)
+                    self.assertEqual(view["report_roles"], ["review"])
+
+    def test_human_choice_with_supported_premise_is_distinct_from_pending_verification(self):
+        def choose(role, rows):
+            if role == "proposal-assessor":
+                for row in rows:
+                    row["result"]["assessments"][0].update(recommendation="needs-user-decision",
+                                                          reason="两份说明都有效，请负责人选择优先规则。")
+        self.before_return = choose
+        batch = self.cli("start")["batch_id"]
+        history, = self.cli("status", batch)["batches"]
+        findings = [f for item in history["artifact_summaries"] for f in item["findings"]]
+        self.assertEqual(len(findings), 2)
+        self.assertTrue(all(f["proposal"]["assessment_recommendation"] == "needs-user-decision"
+                            and f["assessment_premise_status"] == "supported" for f in findings))
 
     def test_six_dispatched_files_require_six_judgments(self):
         for folder in ("third", "fourth", "fifth"):

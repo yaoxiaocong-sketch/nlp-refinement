@@ -8,18 +8,17 @@ import sqlite3
 import tempfile
 import time
 
-from . import codex_exec, cross_review
-from .codex_exec import TurnError, canonical, decode, digest
-from .patch_proposal_adapter import ingest_patch_proposal
+from . import codex_exec, cross_review, premise_verification
+from .codex_exec import TurnError, canonical, decode, digest, safe_strings
+from .patch_proposal_adapter import ingest_patch_proposal, validate_assessment, validate_patch_proposal
 from .review_adapter import (
-    FINGERPRINT_SCHEME, REVIEW_JUDGMENT_SCHEMA, SOURCED_FINGERPRINT_SCHEME, finding_fingerprint, ingest_review,
+    FINGERPRINT_SCHEME, REVIEW_JUDGMENT_SCHEMA, SOURCED_FINGERPRINT_SCHEME, finding_fingerprint, ingest_review, materialize_review_judgment,
 )
-from .sensitive_data import likely_secret_kind
 from .state_store import ReusedThread, StateStoreError
 from .tui_workflow import (
     SnapshotStaleError, bind_assessment_judgment, bind_proposal_intent, build_child_contract, build_proposal_assessment_handoff,
     build_proposal_handoff, build_reviewer_handoff, compose_assessed_v6_proposal,
-    observe_current_artifact_snapshot, workflow_disposition,
+    observe_current_artifact_snapshot, read_current_artifact_bytes, workflow_disposition,
 )
 
 ROLES = ("reviewer", "proposer", "proposal-assessor")
@@ -36,6 +35,14 @@ def stage(store, run_id):
     if state == "NEEDS_PROPOSAL":
         return "proposal-assessor" if store.phase_record(run_id, "proposer") else "proposer"
     return state
+
+
+def require_pending_revision(store, data, role):
+    run_id = data["run_id"]
+    if stage(store, run_id) != role:
+        raise TurnError("phase-state-changed")
+    if store.get_run(run_id)["revision"] != data["run_revision"]:
+        raise TurnError("dispatch-revision-changed")
 
 
 def snapshot_current(store, root, item):
@@ -56,19 +63,6 @@ def snapshot_current(store, root, item):
     finally:
         store.release_lease(run_id, lease["token"], now=now())
     return False
-
-
-def safe_strings(value):
-    if isinstance(value, str):
-        if likely_secret_kind(value):
-            raise TurnError("redacted-copy-required")
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            safe_strings(key)
-            safe_strings(item)
-    elif isinstance(value, list):
-        for item in value:
-            safe_strings(item)
 
 
 def handoff(store, root, item, role):
@@ -151,7 +145,57 @@ def validate_rows(raw, inputs, bindings, role, repetitions):
     return rows
 
 
-def accept_member(store, role, data, result, thread):
+def assessed_proposal(data, wire, thread, *, recheck_root=None):
+    draft = data["proposal_draft"]
+    result, reasons = bind_assessment_judgment(wire, data, thread)
+    threads = {}
+    checks = data.get("premise_checks", {})
+    final_items = []
+    for index, item in enumerate(wire["assessments"]):
+        key = item["finding_id"]
+        check = checks.get(key)
+        if check and "judgment" in check:
+            candidate = dict(check["judgment"], finding_id=key)
+            judging_thread = check["thread"]
+            if check["method"] == "reused" and candidate["premise_status"] == "contradicted" and "scores" in item:
+                # The prior verdict excludes the premise. The current assessor owns
+                # the current draft's scores, even when its wording differs.
+                candidate["scores"] = item["scores"]
+                judging_thread = thread
+            bound, reason = bind_assessment_judgment(dict(wire, assessments=[candidate]), data, judging_thread)
+            entry, = bound["assessments"]
+            if "drafting_status" not in entry:
+                validate_assessment({k: v for k, v in entry.items() if k != "finding_id"}, draft["proposer_id"])
+            if premise_verification.sources_current(recheck_root, check["observation"]):
+                item = candidate
+                threads[key] = judging_thread
+                result["assessments"][index] = entry
+                reasons.update(reason)
+                check["outcome"] = item["premise_status"]
+                if check["outcome"] == "unresolved":
+                    check["fact_to_verify"] = item["fact_to_verify"]
+            else:
+                check["method"] = "source-changed"
+        final_items.append(item)
+    base = dict(data, open_finding_ids=sorted(p["finding_id"] for p in draft["proposals"]),
+                required_target_invariant_by_finding={f["finding_id"]: f["invariant_id"] for f in data["validated_findings"]},
+                reassessment_threads=threads)
+    proposal = compose_assessed_v6_proposal(draft, result, base)
+    if proposal is not None:
+        validate_patch_proposal(proposal)
+    return proposal, result, reasons, final_items
+
+
+def complete_without_patch(store, run_id, snapshot):
+    lease = store.acquire_lease(run_id, "complete-without-patch", now=now())
+    try:
+        store.transition(run_id, store.get_run(run_id)["revision"], lease["token"],
+                         "AWAITING_HUMAN", "AWAITING_HUMAN", snapshot, now())
+    finally:
+        store.release_lease(run_id, lease["token"], now=now())
+
+
+def accept_member(store, role, data, result, thread, root):
     run_id = data["run_id"]
     if role == "reviewer":
         result, locations, origins = result
@@ -160,36 +204,86 @@ def accept_member(store, role, data, result, thread):
         if origins:
             store.save_phase(run_id, "review-evidence", origins)
         store.save_phase(run_id, role, locations)
-        reviewed = ingest_review(store, run_id, result, data["snapshot_hash"], "caller-attested-redacted", now())
+        ingest_review(store, run_id, result, data["snapshot_hash"], "caller-attested-redacted", now())
         if not result["findings"]:
-            lease = store.acquire_lease(run_id, "complete-clean-review", now=now())
-            try:
-                store.transition(run_id, reviewed["run"]["revision"], lease["token"],
-                                 "AWAITING_HUMAN", "AWAITING_HUMAN", data["snapshot_hash"], now())
-            finally:
-                store.release_lease(run_id, lease["token"], now=now())
+            complete_without_patch(store, run_id, data["snapshot_hash"])
     elif role == "proposer":
         store.save_phase(run_id, role, bind_proposal_intent(result, data, thread))
     else:
-        draft = data["proposal_draft"]
-        wire = result
-        result, reasons = bind_assessment_judgment(wire, data, thread)
-        ids = {p["finding_id"] for p in draft["proposals"]}
-        base = dict(data, open_finding_ids=sorted(ids), required_target_invariant_by_finding={
-            f["finding_id"]: f["invariant_id"] for f in data["validated_findings"]
-        })
-        proposal = compose_assessed_v6_proposal(draft, result, base)
-        ingest_patch_proposal(store, run_id, proposal, data["snapshot_hash"], "caller-attested-redacted", now())
+        proposal, result, reasons, final_items = assessed_proposal(data, result, thread, recheck_root=root)
+        if proposal is not None:
+            ingest_patch_proposal(store, run_id, proposal, data["snapshot_hash"], "caller-attested-redacted", now())
+        else:
+            complete_without_patch(store, run_id, data["snapshot_hash"])
         store.save_phase(run_id, role, {"assessment": result, "reasons": reasons})
-        return {
-            bound["finding_id"]: {
-                "premise_status": item["premise_status"],
-                "model_recommendation": item.get("recommendation"),
-                "final_recommendation": bound["recommendation"],
-                "decision_source": "assessor" if item["premise_status"] == "supported" else "root",
-            }
-            for item, bound in zip(wire["assessments"], result["assessments"], strict=True)
-        }
+        checks = data.get("premise_checks", {})
+        for item in final_items:
+            if item["premise_status"] == "contradicted" and item["finding_id"] not in checks:
+                checks[item["finding_id"]] = {"outcome": "contradicted", "method": "initial-assessment",
+                                              "contradicting_evidence": item["contradicting_evidence"]}
+        if checks:
+            store.save_phase(run_id, "premise-verification", checks)
+            for check in checks.values():
+                if check["method"] == "reassessed" and check["outcome"] != "unresolved":
+                    identity = check["premise_id"] if check["outcome"] == "contradicted" else check["identity"]
+                    store.save_phase(run_id, "premise-result:" + identity,
+                                     {"thread": check["thread"], "judgment": check["judgment"]})
+        decisions = {}
+        for item, bound in zip(final_items, result["assessments"], strict=True):
+            decision = {"premise_status": item["premise_status"]}
+            if "drafting_status" in bound:
+                decision.update(drafting_status=bound["drafting_status"], decision_source="assessor",
+                                assessor_id=bound["assessor_id"])
+            else:
+                decision.update(model_recommendation=item.get("recommendation"),
+                                final_recommendation=bound["recommendation"],
+                                decision_source="assessor" if item["premise_status"] == "supported" else "root")
+            decisions[bound["finding_id"]] = decision
+        return decisions
+
+
+def cross_verdict(store, batch_id, attempt, fingerprint, run_id, packet, char_limit, progress):
+    wire = canonical(packet)
+    receipt = {"parent_attempt": attempt, "fingerprint": fingerprint, "run_id": run_id,
+               "source_snapshots": {s["relative_path"]: s["snapshot_hash"] for s in packet["sources"]},
+               "prompt_sha256": digest(wire.encode()), "prompt_chars": len(wire),
+               "model": codex_exec.MODEL, "instructions_sha256": digest(cross_review.VERIFY_INSTRUCTIONS.encode()),
+               "output_schema_sha256": digest(canonical(cross_review.VERIFY_SCHEMA).encode())}
+    receipt["source_snapshots"].update(packet.get("observation", {}).get("source_snapshots", {}))
+    if len(wire) > char_limit:
+        raise TurnError("cross-file-input-too-large", prompt_chars=len(wire), max_chars=char_limit)
+    if "observation" in packet:
+        receipt["observation_sha256"] = digest(canonical(packet["observation"]).encode())
+        for event in reversed(store.list_batch_events(batch_id)):
+            prior = event["payload"]
+            if (event["event_type"] == "cross-check-result" and "judgment" in prior
+                    and all(prior.get(k) == receipt[k] for k in ("run_id", "fingerprint", "prompt_sha256",
+                            "instructions_sha256", "output_schema_sha256", "model"))):
+                return cross_review.validate_verdict(prior["judgment"]), prior["thread"]
+    store.phase_event(batch_id, "cross-check-dispatch", receipt, now())
+    progress("cross-file-reviewer")
+    try:
+        final = codex_exec.execute(wire.encode(), instructions=cross_review.VERIFY_INSTRUCTIONS,
+                                   output_schema=cross_review.VERIFY_SCHEMA)
+        receipt.update(output_sha256=digest(final.output), transport_notices=final.transport_notices,
+                       codex_executable=final.executable)
+        if not isinstance(final.thread, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", final.thread):
+            raise TurnError("invalid-thread-id")
+        receipt["thread"] = final.thread
+        store.claim_thread(batch_id, final.thread)
+        value = decode(final.output)
+        safe_strings(value)
+        verdict = cross_review.validate_verdict(value)
+        store.phase_event(batch_id, "cross-check-result", dict(receipt, verdict=verdict["verdict"], judgment=verdict), now())
+        return verdict, final.thread
+    except ReusedThread as error:
+        raise TurnError("thread-reused") from error
+    except (ValueError, RecursionError) as error:
+        store.phase_event(batch_id, "cross-check-failed", receipt, now())
+        if isinstance(error, TurnError) and str(error) not in {"model-context-limit", "model-input-too-large"}:
+            raise
+        raise TurnError("cross-file-check-failed", cause=str(error) if isinstance(error, TurnError)
+                        else "invalid-cross-file-response") from error
 
 
 def verify_relations(store, root, batch_id, attempt, prepared, inputs, members, char_limit, progress):
@@ -211,82 +305,122 @@ def verify_relations(store, root, batch_id, attempt, prepared, inputs, members, 
                 return stale
             target = inputs[run_id]["artifact_relative_path"]
             packet = cross_review.verification_packet(finding, target, sources, by_path)
-            wire = canonical(packet)
-            receipt = {"parent_attempt": attempt, "fingerprint": fingerprint, "run_id": run_id,
-                       "source_snapshots": {s["relative_path"]: s["snapshot_hash"] for s in sources},
-                       "prompt_sha256": digest(wire.encode()), "prompt_chars": len(wire),
-                       "model": codex_exec.MODEL, "instructions_sha256": digest(cross_review.VERIFY_INSTRUCTIONS.encode()),
-                       "output_schema_sha256": digest(canonical(cross_review.VERIFY_SCHEMA).encode())}
-            if len(wire) > char_limit:
-                raise TurnError("cross-file-input-too-large", prompt_chars=len(wire), max_chars=char_limit)
-            store.phase_event(batch_id, "cross-check-dispatch", receipt, now())
-            progress("cross-file-reviewer")
-            try:
-                final = codex_exec.execute(wire.encode(), instructions=cross_review.VERIFY_INSTRUCTIONS,
-                                           output_schema=cross_review.VERIFY_SCHEMA)
-                receipt.update(output_sha256=digest(final.output), transport_notices=final.transport_notices,
-                               codex_executable=final.executable)
-                if not isinstance(final.thread, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", final.thread):
-                    raise TurnError("invalid-thread-id")
-                receipt["thread"] = final.thread
-                store.claim_thread(batch_id, final.thread)
-                value = decode(final.output)
-                safe_strings(value)
-                verdict = cross_review.validate_verdict(value)
-                store.phase_event(batch_id, "cross-check-result", dict(receipt, verdict=verdict["verdict"]), now())
-                inputs[run_id].setdefault("cross_checks", []).append({
-                    "candidate_fingerprint": fingerprint, "statement": finding["statement"], "sources": sources,
-                    "thread": final.thread, **verdict,
-                })
-            except ReusedThread as error:
-                raise TurnError("thread-reused") from error
-            except (ValueError, RecursionError) as error:
-                store.phase_event(batch_id, "cross-check-failed", receipt, now())
-                if isinstance(error, TurnError) and str(error) not in {"model-context-limit", "model-input-too-large"}:
-                    raise
-                raise TurnError("cross-file-check-failed", cause=str(error) if isinstance(error, TurnError)
-                                else "invalid-cross-file-response") from error
-            if verdict["verdict"] == "confirmed":
-                origin.update(edit_assumption=verdict["edit_assumption"], cross_file_reason=verdict["reason"])
-            elif verdict["verdict"] == "single-file":
-                finding["statement"] = verdict["reason"]
-                local = [s for s in sources if s["relative_path"] == target]
-                new_key = finding_fingerprint(inputs[run_id], finding, local)
-                finding["fingerprint"] = new_key
-                del origins[fingerprint]
-                origins[new_key] = {"evidence_sources": local}
-                if fingerprint in locations:
-                    locations[new_key] = locations.pop(fingerprint)
-            else:
-                review["findings"].remove(finding)
-                locations.pop(fingerprint, None)
-                del origins[fingerprint]
-                review["summary"] = f"核验后保留 {len(review['findings'])} 项发现。"
+            def dispatch(body):
+                return cross_verdict(store, batch_id, attempt, fingerprint, run_id, body, char_limit, progress)
+
+            verdict, thread = dispatch(packet)
+            check = {"candidate_fingerprint": fingerprint, "statement": finding["statement"], "sources": sources,
+                     "thread": thread, **verdict}
+            if verdict["verdict"] == "insufficient":
+                check.update(initial_verdict=verdict, candidate=dict(finding))
+                observation = premise_verification.cross_observation(root, verdict["gap"], sources)
+                if observation:
+                    stale = [members_by_path[p]["child_run_id"] for p in paths
+                             if not snapshot_current(store, root, members_by_path[p])]
+                    if stale:
+                        return stale
+                    verdict, thread = dispatch({**packet, "gap": verdict["gap"], "observation": observation})
+                    check.update(**verdict, observation=observation, supplemental_thread=thread)
+            inputs[run_id].setdefault("cross_checks", []).append(check)
+            apply_cross_check(inputs[run_id], prepared[run_id], finding, check)
     return []
+
+
+def apply_cross_check(data, prepared, finding, check):
+    review, locations, origins = prepared
+    fingerprint = check["candidate_fingerprint"]
+    origin = origins[fingerprint]
+    sources = check["sources"]
+    target = data["artifact_relative_path"]
+    if check["verdict"] == "confirmed":
+        if "observation" in check:
+            origin["verification_observation"] = check["observation"]
+        origin.update(edit_assumption=check["edit_assumption"], cross_file_reason=check["reason"])
+    elif check["verdict"] == "single-file":
+        finding["statement"] = check["reason"]
+        local = [s for s in sources if s["relative_path"] == target]
+        new_key = finding_fingerprint(data, finding, local)
+        finding["fingerprint"] = new_key
+        del origins[fingerprint]
+        origins[new_key] = {"evidence_sources": local}
+        if fingerprint in locations:
+            locations[new_key] = locations.pop(fingerprint)
+    else:
+        review["findings"].remove(finding)
+        locations.pop(fingerprint, None)
+        del origins[fingerprint]
+        review["summary"] = f"核验后保留 {len(review['findings'])} 项发现。"
+
+
+def review_followup(store, root, batch_id, member, seed, attempt, char_limit, progress):
+    """Replay only the saved candidate against its original documents and a new observation."""
+    run_id = member["child_run_id"]
+    data = handoff(store, root, member, "reviewer")
+    check = dict(seed["check"], observation=seed["observation"], original_batch=seed["original_batch"])
+    data["cross_checks"] = [check]
+    if not snapshot_current(store, root, member) or not dependencies_current(store, root, member, data):
+        return
+    documents = {}
+    for source in check["sources"]:
+        path = source["relative_path"]
+        if path not in documents:
+            _, raw = read_current_artifact_bytes(root, path)
+            if digest(raw) != source["snapshot_hash"]:
+                raise TurnError("cross-evidence-source-changed")
+            documents[path] = {"artifact_relative_path": path, "snapshot_hash": digest(raw),
+                               "artifact_model_view": raw.decode("utf-8")}
+        cross_review.grounded_quote(documents[path], source["quote"])
+    original = {k: v for k, v in check["candidate"].items() if k != "fingerprint"}
+    review, locations = materialize_review_judgment({
+        "phase_name": "review", "schema_version": REVIEW_JUDGMENT_SCHEMA, "reviewer_id": "cross-file-reviewer",
+        "summary": "复核已记录的跨文件候选。", "findings": [original]}, data, source_sets=[check["sources"]])
+    finding, = review["findings"]
+    fingerprint = finding["fingerprint"]
+    if fingerprint != check["candidate_fingerprint"]:
+        raise TurnError("cross-candidate-binding-mismatch")
+    packet = cross_review.verification_packet(finding, member["relative_path"], check["sources"], documents)
+    packet.update(gap=check["gap"], observation=seed["observation"])
+    verdict, thread = cross_verdict(store, batch_id, attempt, fingerprint, run_id, packet, char_limit, progress)
+    check.update(**verdict, supplemental_thread=thread)
+    prepared = (review, locations, {fingerprint: {"evidence_sources": check["sources"]}})
+    apply_cross_check(data, prepared, finding, check)
+    with store.phase_transaction():
+        if not snapshot_current(store, root, member) or not dependencies_current(store, root, member, data):
+            return
+        require_pending_revision(store, data, "reviewer")
+        accept_member(store, "reviewer", data, prepared, thread, root)
+        store.phase_event(batch_id, "phase-accepted", {"role": "reviewer", "thread": thread, "attempt": attempt,
+                          "packet_version": "cross-followup/v1", "original_batch": seed["original_batch"],
+                          "fingerprint": fingerprint}, now())
 
 
 def dependencies_current(store, root, member, data):
     """A changed peer invalidates the pending owner's handoff, even on resume."""
-    for finding in data.get("validated_findings", []):
-        for source in finding.get("evidence_sources", []):
-            path = source["relative_path"]
-            if path == member["relative_path"]:
-                continue
+    sources = []
+    for entry in [*data.get("cross_checks", []), *data.get("validated_findings", [])]:
+        sources.extend(entry.get("sources", entry.get("evidence_sources", [])))
+        observation = entry.get("observation") or entry.get("verification_observation", {})
+        sources.extend({"relative_path": path, "snapshot_hash": snapshot}
+                       for path, snapshot in observation.get("source_snapshots", {}).items())
+    for source in sources:
+        path = source["relative_path"]
+        if path == member["relative_path"]:
+            continue
+        try:
+            current = observe_current_artifact_snapshot(root, path)
+        except (SnapshotStaleError, OSError):
+            current = None
+        if current != source["snapshot_hash"]:
+            run_id = member["child_run_id"]
+            lease = store.acquire_lease(run_id, "cross-file-snapshot", now=now())
             try:
-                current = observe_current_artifact_snapshot(root, path)
-            except (SnapshotStaleError, OSError):
-                current = None
-            if current != source["snapshot_hash"]:
-                run_id = member["child_run_id"]
-                lease = store.acquire_lease(run_id, "cross-file-snapshot", now=now())
-                try:
-                    store.block_for_controller_preflight(run_id, store.get_run(run_id)["revision"], lease["token"],
-                                                         "evidence-snapshot-stale", now(), dependency={
-                                                             "relative_path": path, "expected": source["snapshot_hash"],
-                                                             "observed": current})
-                finally:
-                    store.release_lease(run_id, lease["token"], now=now())
-                return False
+                store.block_for_controller_preflight(run_id, store.get_run(run_id)["revision"], lease["token"],
+                                                     "evidence-snapshot-stale", now(), dependency={
+                                                         "relative_path": path, "expected": source["snapshot_hash"],
+                                                         "observed": current})
+            finally:
+                store.release_lease(run_id, lease["token"], now=now())
+            return False
     return True
 
 
@@ -294,7 +428,7 @@ def empty_packet(role, attempt):
     contract = build_child_contract(role)
     packet_instructions = (
         "Return all assigned items exactly once. For review, evidence must be a verbatim substring; "
-        "statement explains its impact. For proposer use only the source edit fields. "
+        "statement explains its impact. For proposer return one edit or one alternative_item per finding. "
         "Each assessment must justify its recommendation."
     )
     if role == "reviewer":
@@ -304,17 +438,16 @@ def empty_packet(role, attempt):
             " In the output items object, fill every displayed key exactly once, including a complete result "
             "with empty findings for an artifact with no findings. Each key belongs to its corresponding input artifact."
         )
-        model_instructions = codex_exec.reviewer_instructions()
     else:
         version = "batch-exec/v2"
         shape = [{"member_ref": "copy exactly from the corresponding item", "result": "object matching contract"}]
-        model_instructions = codex_exec.INSTRUCTIONS
         if role == "proposal-assessor":
+            shape[0]["result"] = {"schema_version": contract["output_schema"],
+                                  "assessments": ["one judgment per finding_id using the fields for its premise_status"]}
             packet_instructions = "Return each assigned item exactly once using the fields for its premise_status."
-            model_instructions = codex_exec.ASSESSOR_INSTRUCTIONS
     packet = {"version": version, "role": role, "attempt": attempt, "contract": contract,
               "response_shape": {"items": shape}, "instructions": packet_instructions, "items": []}
-    return packet, model_instructions
+    return packet, codex_exec.role_instructions(role)
 
 
 def run_phase(store, root, batch_id, role, members, progress, *, char_limit=None):
@@ -327,6 +460,11 @@ def run_phase(store, root, batch_id, role, members, progress, *, char_limit=None
     try:
         if char_limit is None:
             char_limit = codex_exec.INPUT_CHAR_LIMIT
+        if role == "reviewer" and len(members) == 1:
+            seed = store.phase_record(members[0]["child_run_id"], "cross-followup")
+            if seed:
+                review_followup(store, root, batch_id, members[0], seed, attempt, char_limit, progress)
+                return 1
         packet, model_instructions = empty_packet(role, attempt)
         inputs, bindings = {}, {}
         # Compact JSON grows by the serialized entry and a comma after the first.
@@ -420,6 +558,20 @@ def run_phase(store, root, batch_id, role, members, progress, *, char_limit=None
                     store.phase_event(batch_id, "phase-superseded", dict(facts, stale=stale), now())
                     return 0
             rows = prepared
+        if role == "proposal-assessor":
+            # Validate every provisional answer before any evidence leaves the root.
+            for run_id, data in inputs.items():
+                detail = {"stage": "accept-member", "run_id": run_id}
+                require_pending_revision(store, data, role)
+                assessed_proposal(data, rows[run_id], final.thread)
+            detail = {"stage": "premise-verification"}
+            stale = [m["child_run_id"] for m in members if not snapshot_current(store, root, m)
+                     or not dependencies_current(store, root, m, inputs[m["child_run_id"]])]
+            if stale:
+                store.phase_event(batch_id, "phase-superseded", dict(facts, stale=stale), now())
+                return 0
+            to_check = premise_verification.prepare(store, root, batch_id, inputs, rows, attempt, model_instructions)
+            premise_verification.reassess(store, batch_id, attempt, to_check, char_limit, progress, model_instructions)
         with store.phase_transaction():
             detail = {"stage": "snapshot-check"}
             stale = [item["child_run_id"] for item in members if not snapshot_current(store, root, item)
@@ -430,11 +582,8 @@ def run_phase(store, root, batch_id, role, members, progress, *, char_limit=None
             assessment_decisions = {}
             for run_id, data in inputs.items():
                 detail = {"stage": "accept-member", "run_id": run_id}
-                if stage(store, run_id) != role:
-                    raise TurnError("phase-state-changed")
-                if store.get_run(run_id)["revision"] != data["run_revision"]:
-                    raise TurnError("dispatch-revision-changed")
-                decisions = accept_member(store, role, data, rows[run_id], final.thread)
+                require_pending_revision(store, data, role)
+                decisions = accept_member(store, role, data, rows[run_id], final.thread, root)
                 if role == "proposal-assessor":
                     assessment_decisions[run_id] = decisions
             if role == "proposal-assessor":
@@ -448,7 +597,7 @@ def run_phase(store, root, batch_id, role, members, progress, *, char_limit=None
     except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError) as error:
         code = str(error) if isinstance(error, TurnError) else getattr(error, "diagnostic_code", None) or "invalid-" + role + "-output"
         detail.update(getattr(error, "detail", {}))
-        if code in {"model-context-limit", "model-input-too-large"}:
+        if code in {"model-context-limit", "model-input-too-large"} and "prompt_bytes" in facts:
             detail.update(role=role, prompt_bytes=facts["prompt_bytes"], prompt_chars=facts["prompt_chars"],
                           member_count=len(members))
             if len(members) > 1:

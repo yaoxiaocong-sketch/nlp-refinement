@@ -111,14 +111,14 @@ class TuiWorkflowTests(unittest.TestCase):
 
     def test_child_contracts_are_closed_and_derived_from_the_phase_validators(self) -> None:
         proposer = build_child_contract("proposer")
-        self.assertEqual(proposer["output_schema"], "proposal-intent/v1")
+        self.assertEqual(proposer["output_schema"], "proposal-intent/v2")
         self.assertEqual(set(proposer["top_level_fields"]),
                          {"schema_version", "summary", "no_target_write_attestation", "proposals"})
         fields = set(proposer["collection_item_fields"]["proposals"])
         self.assertTrue({"finding_id", "exact_old_text", "replacement_text", "additional_target_invariants"} <= fields)
         self.assertFalse(fields & {"target_reference", "causal_evidence_refs", "unified_diff", "authorization_basis"})
         assessor = build_child_contract("proposal-assessor")
-        self.assertEqual(assessor["output_schema"], "assessment-judgment/v3")
+        self.assertEqual(assessor["output_schema"], "assessment-judgment/v4")
         self.assertEqual(set(assessor["top_level_fields"]), {"schema_version", "assessments"})
         self.assertEqual(set(assessor["common_assessment_fields"]), {"finding_id", "scores", "premise_status"})
         self.assertEqual(assessor["additional_required_fields_by_premise"], {
@@ -185,7 +185,7 @@ class TuiWorkflowTests(unittest.TestCase):
         for method in ("产生它的上一步", "缺失时指出",
                        "校验对象与实际对象"):
             self.assertIn(method, codex_exec.reviewer_instructions())
-            self.assertNotIn(method, codex_exec.INSTRUCTIONS)
+            self.assertNotIn(method, codex_exec.role_instructions("proposer"))
             self.assertNotIn(method, " ".join(contract["semantic_requirements"]))
             for role in ("proposer", "proposal-assessor"):
                 self.assertNotIn(method, " ".join(build_child_contract(role)["semantic_requirements"]))
@@ -211,7 +211,7 @@ class TuiWorkflowTests(unittest.TestCase):
         self.assertEqual(handoff["artifact_relative_path"], "AGENTS.md")
         self.assertEqual(handoff["review_artifact_id"], accepted["artifact_id"])
         self.assertEqual(handoff["open_finding_ids"], ["F-001"])
-        self.assertEqual(handoff["proposal_draft_schema"], "proposal-draft/v2")
+        self.assertEqual(handoff["proposal_draft_schema"], "proposal-draft/v3")
         self.assertEqual(handoff["final_proposal_schema"], "patch-proposal-result/v6")
         self.assertEqual(handoff["artifact_model_view"], "# fixture artifact\n")
         self.assertEqual([finding["finding_id"] for finding in handoff["validated_findings"]], ["F-001"])

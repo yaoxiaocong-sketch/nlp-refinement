@@ -58,9 +58,15 @@ VERIFY_INSTRUCTIONS = """你是批次 reviewer 的跨文件复核步骤。只使
 不执行任何操作或工具。检查引文是否共同约束同一对象、版本、角色和条件。沿完整交接追查例外、优先级和中间转换。
 只有能给出具体反例且确实需要这些文件时返回 confirmed。若规则兼容，返回 compatible；若仅凭拟修改文件的所引文字就能支持原发现及其建议，返回 single-file，reason 只写本文件可证明的问题。若非同一约定、只能证明另一项判断、缺少必要的转换或例外文件、或无法证明这个候选，返回 insufficient。用简体中文给出判断依据。
 confirmed 时写 edit_assumption：说明假设以哪条约定为准，因此建议改指定目标文件。其余 verdict 的该字段返回空串。
+insufficient 时在 gap 写 question、supports、rules_out：哪项具体事实会改变结论、什么观察分别支持或排除。kind 对安装诊断默认查找返回什么用 diagnostic-lookup，其他用 other；其余 verdict 的 gap 为 null。
+若有 observation，依据它的对象、适用条件和范围复核同一候选；静态分支不能证明实际用户经历。
 只复核所给候选，不创作新发现，不把文档冲突表述为实际发生的故障。"""
 VERIFY_SCHEMA = object_schema({"verdict": {"type": "string", "enum": ["confirmed", "single-file", "compatible", "insufficient"]},
-                               "reason": {"type": "string"}, "edit_assumption": {"type": "string"}})
+                               "reason": {"type": "string"}, "edit_assumption": {"type": "string"},
+                              "gap": {"anyOf": [{"type": "null"}, object_schema({
+                                  "kind": {"type": "string", "enum": ["diagnostic-lookup", "other"]},
+                                  **{k: {"type": "string"} for k in ("question", "supports", "rules_out")}
+                              })]}})
 
 
 def grounded_quote(data, quote):
@@ -114,4 +120,12 @@ def validate_verdict(value):
             or not isinstance(value["edit_assumption"], str)
             or bool(value["edit_assumption"].strip()) != (value["verdict"] == "confirmed")):
         raise TurnError("invalid-cross-file-verdict")
+    gap = value["gap"]
+    if value["verdict"] == "insufficient":
+        require_fields(gap, {"kind", "question", "supports", "rules_out"}, "verification.gap")
+        if (gap["kind"] not in ("diagnostic-lookup", "other") or
+                any(not isinstance(gap[k], str) or not gap[k].strip() for k in ("question", "supports", "rules_out"))):
+            raise TurnError("invalid-cross-file-gap")
+    elif gap is not None:
+        raise TurnError("invalid-cross-file-gap")
     return value

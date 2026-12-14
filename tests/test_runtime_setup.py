@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -27,6 +28,8 @@ def load_module() -> object:
 
 class RuntimeSetupTests(unittest.TestCase):
     def setUp(self) -> None:
+        config = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=config))
         self.module = load_module()
 
     @staticmethod
@@ -187,6 +190,27 @@ class RuntimeSetupTests(unittest.TestCase):
     def test_relative_or_incomplete_plugin_configuration_stops_without_bootstrap(self) -> None:
         result = self.module.run(plugin_root=Path("relative-plugin-root"), apply=False)
         self.assertEqual(result["code"], "BOOTSTRAP_ROOT_OR_RELEASE_UNAVAILABLE")
+
+    def test_damaged_plugin_inputs_explain_what_to_repair_at_the_setup_entry(self):
+        for filename, bad_url in (("plugin.json", False), ("runtime-bootstrap-config.json", False),
+                                  ("runtime-bootstrap-config.json", True)):
+            with self.subTest(filename=filename, bad_url=bad_url), tempfile.TemporaryDirectory() as directory:
+                plugin = self.write_plugin_root(Path(directory) / "plugin")
+                file = plugin / filename
+                if bad_url:
+                    config = json.loads(file.read_text())
+                    config["release_manifest"]["url"] = "https://[missing-bracket"
+                    file.write_text(json.dumps(config))
+                else:
+                    file.write_bytes(b"\xff")
+                run = subprocess.run([sys.executable, SCRIPT, "--plugin-root", plugin],
+                                     capture_output=True, text=True)
+                self.assertEqual((run.returncode, run.stderr), (2, ""))
+                result = json.loads(run.stdout)
+                self.assertEqual((result["status"], result["code"], result["completed_stages"]),
+                                 ("BLOCKED", "BOOTSTRAP_ROOT_OR_RELEASE_UNAVAILABLE", []))
+                self.assertIn(str(file), result["next_action"])
+                self.assertIn("release_manifest.url" if bad_url else "invalid UTF-8", result["next_action"])
 
 
 if __name__ == "__main__":

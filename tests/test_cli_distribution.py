@@ -43,10 +43,12 @@ class CliDistributionTests(unittest.TestCase):
         resource_root = ROOT / "nlp_refinement" / "resources"
         self.assertTrue((resource_root / "schemas" / "v6" / "review-result.schema.json").is_file())
         self.assertTrue((resource_root / "schemas" / "inventory" / "v3" / "artifact-inventory.schema.json").is_file())
-        self.assertTrue((resource_root / "reviewer.md").is_file())
+        guides = ["reviewer.md", "proposer.md", "proposal-assessor.md"]
+        for guide in guides:
+            self.assertTrue((resource_root / guide).is_file())
         self.assertEqual(
             package["tool"]["setuptools"]["package-data"]["nlp_refinement.resources"],
-            ["reviewer.md", "schemas/v6/review-result.schema.json", "schemas/inventory/v3/*.json", "schemas/ledger/v1/*.json"],
+            guides + ["schemas/v6/review-result.schema.json", "schemas/inventory/v3/*.json", "schemas/ledger/v1/*.json"],
         )
 
     def test_normal_command_does_not_expose_retired_host_execution(self) -> None:

@@ -1,5 +1,24 @@
 # 跨文件审查首版验收
 
+## 有新证据时怎样复核
+
+控制器在审查阶段记录候选指纹、源文件快照、初判理由、所缺事实和支持／排除条件。对于安装与诊断两份 Skill 的默认查找问题，控制器只读识别已核对过的诊断实现，把适用条件和分支结果交给跨文件 reviewer 再判一次。不能识别的版本留待补证。只读查看批次不会派发模型。
+
+以后获得证据时，从该批次的 `cross_file_coverage.unresolved_candidates` 取得候选指纹。维护者可运行：
+
+```sh
+nlp-refinement-controller start --recheck BATCH_ID --candidate FINGERPRINT
+nlp-refinement-controller start --recheck BATCH_ID --candidate FINGERPRINT --evidence /absolute/owner-local/receipt.json
+```
+
+第一条检查是否出现了可识别的新证据。第二条提交由维护者提供的观察；其来源和结论仍须在复核时区分。回执文件放在目标项目外，JSON 如下。两个 Skill 的路径、SHA-256 和候选指纹从原批次的跨文件记录取得；此类诊断回执还须填入实际被测诊断脚本的 SHA-256。`other` 类型的回执仅适用于所引文档的快照，不能据此证明另一个脚本版本的行为。
+
+```json
+{"schema":"cross-observation/v1","batch_id":"<原批次>","candidate_fingerprint":"<候选指纹>","conditions":"<测试环境及触发步骤>","observed":"<观察到的结果>","source_snapshots":{".agents/skills/nlp-refine-setup/SKILL.md":"<快照>",".agents/skills/nlp-review-propose/SKILL.md":"<快照>","scripts/nlp_refinement_runtime_diagnose.py":"<被测脚本快照>"}}
+```
+
+匹配的新证据产生关联批次，只复核原候选。原批次保留当时的结论和计数；重复提供同一观察返回已有批次。缺少当前契约所需原始判断的旧记录可查阅，重新审查后才能使用此入口。
+
 ## 用户能看到什么
 
 两份说明约束同一个决定、却要求互斥动作时，报告应指出涉及的文件、逐字原文，以及在什么条件下读者会遇到冲突。两份说明的优先级未知时，允许对其中一份提出修改。提案标明假设以哪条约定为准，独立评估者可以维持、否定或暂缓该建议。决定权属于人。

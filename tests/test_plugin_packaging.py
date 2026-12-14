@@ -45,6 +45,15 @@ class PluginPackagingTests(unittest.TestCase):
         )
         self.assertFalse((ROOT / ".agents" / "skills" / "nlp-refine" / "SKILL.md").exists())
 
+    def test_review_skill_uses_the_controller_display_fields_and_offers_path_diagnosis(self) -> None:
+        skill = (ROOT / ".agents/skills/nlp-review-propose/SKILL.md").read_text(encoding="utf-8")
+        for field in ("heading_prefix", "assessment_premise_status", "cross_file_coverage.notice"):
+            self.assertIn(f"`{field}`", skill)
+        self.assertIn("帮我检查这个窗口能否找到审查程序", skill)
+        self.assertIn("scripts/nlp_refinement_runtime_diagnose.py", skill)
+        self.assertIn("--candidate", skill)
+        self.assertTrue((ROOT / "scripts/nlp_refinement_runtime_diagnose.py").is_file())
+
     def test_authoritative_documents_describe_the_foreground_controller_boundary(self) -> None:
         for path in [ROOT / "AGENTS.md", ROOT / "README.md"]:
             text = path.read_text(encoding="utf-8")

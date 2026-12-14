@@ -1,10 +1,10 @@
 {
   "schema_version": "nlp-refinement-runtime-bootstrap/v1",
   "plugin_name": "nlp-refinement-cli",
-  "plugin_version": "0.18.0",
+  "plugin_version": "0.19.0",
   "release_manifest": {
-    "url": "https://github.com/yaoxiaocong-sketch/nlp-refinement/releases/download/v0.18.0/nlp-refinement-runtime-0.18.0.json",
-    "sha256": "b289a97f8aadbdc5cd9f8d0e63e9d8c26b54d6f30a6a1559f717d2f17f80ca03",
-    "source_path": "releases/nlp-refinement-runtime-0.18.0.json"
+    "url": "https://github.com/yaoxiaocong-sketch/nlp-refinement/releases/download/v0.19.0/nlp-refinement-runtime-0.19.0.json",
+    "sha256": "54601ab5fd0e3672cfabae46d48b700f68f66d7c42698a1671af19248351b92f",
+    "source_path": "releases/nlp-refinement-runtime-0.19.0.json"
   }
 }

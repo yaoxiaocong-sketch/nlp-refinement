@@ -73,8 +73,20 @@ _ASSESSMENT_ITEM_FIELDS = {
     "finding_id", "assessor_id", "evidence_refs", "scores", "total_score", "recommendation",
     "runtime_effectiveness",
 }
-PROPOSAL_INTENT = "proposal-intent/v1"
-ASSESSMENT_JUDGMENT = "assessment-judgment/v3"
+PROPOSAL_INTENT = "proposal-intent/v2"
+ASSESSMENT_JUDGMENT = "assessment-judgment/v4"
+DRAFT_SCHEMA = "proposal-draft/v3"
+ASSESSMENT_SCHEMA = "proposal-assessment/v2"
+NO_DRAFT = "insufficient-evidence"
+_NO_DRAFT_FIELDS = {"finding_id", "outcome", "missing_evidence", "drafting_impact"}
+_NO_DRAFT_JUDGMENT_FIELDS = {"finding_id", "premise_status", "drafting_status", "drafting_reason"}
+_BOUND_NO_DRAFT_FIELDS = _NO_DRAFT_JUDGMENT_FIELDS | {"assessor_id", "evidence_refs"}
+_DRAFTING_CHOICES = {
+    "supported": [NO_DRAFT, "draftable"], "unresolved": [NO_DRAFT, "draftable"],
+    "contradicted": ["not-applicable"],
+}
+
+
 _INTENT_FIELDS = {"schema_version", "summary", "no_target_write_attestation", "proposals"}
 _INTENT_ITEM_FIELDS = (_DRAFT_PROPOSAL_FIELDS - {
     "target_reference", "causal_evidence_refs", "authorization_basis", "target_invariants",
@@ -117,6 +129,10 @@ _CHILD_PROHIBITIONS = [
     "do not create, modify, apply, or test a target patch",
     "return exactly one JSON object and no prose or Markdown",
 ]
+
+
+def is_no_draft(item):
+    return isinstance(item, dict) and item.get("outcome") == NO_DRAFT
 
 
 def build_child_contract(role: str) -> dict[str, Any]:
@@ -168,9 +184,11 @@ def build_child_contract(role: str) -> dict[str, Any]:
             "top_level_fields": sorted(_INTENT_FIELDS),
             "top_level_literal_fields": {"schema_version": PROPOSAL_INTENT, "no_target_write_attestation": True},
             "collection_item_fields": {"proposals": sorted(_INTENT_ITEM_FIELDS)},
+            "alternative_item": {"outcome": NO_DRAFT, "exact_fields": sorted(_NO_DRAFT_FIELDS)},
             "edit_intent_requirements": dict(_EDIT_INTENT_REQUIREMENTS),
             "semantic_requirements": [
-                "Return one proposal per validated finding_id. Copy exact_old_text verbatim from the artifact.",
+                "Return exactly one item per validated finding_id. For an edit use the proposal fields and copy exact_old_text verbatim. "
+                "If the evidence cannot support a specific repair, use alternative_item alone. Identify the missing evidence and how it affects the choice of repair.",
                 "additional_target_invariants is an array of any other requirements to preserve; use [] if none.",
                 "summary and all proposal fields other than additional_target_invariants are strings.",
                 "replacement_text may be empty. All other strings must be nonempty.",
@@ -191,31 +209,30 @@ def build_child_contract(role: str) -> dict[str, Any]:
             "supported_recommendation_choices": list(_ASSESSMENT_RECOMMENDATIONS),
             "recommend_minimums": {"total": RECOMMEND_MIN_TOTAL, **RECOMMEND_MIN_SCORES},
             "score_limits": dict(SCORE_LIMITS),
+            "assessment_for_no_draft": {
+                "common_fields": sorted(_NO_DRAFT_JUDGMENT_FIELDS),
+                "required_evidence_field": {p: fields[0] for p, fields in _PREMISE_RULES.items()},
+                "drafting_status_by_premise": deepcopy(_DRAFTING_CHOICES),
+                "instructions": "Use only these fields for an insufficient-evidence proposer outcome. Optional fact_check only for unresolved. No scores or recommendation.",
+            },
             "semantic_requirements": [
-                "Return one assessment per draft finding_id, with all eight integer scores and the fields for its premise_status.",
-                "First assess whether the supplied evidence supports the triggering condition and consequence claimed by the finding. "
-                "A validated finding ID binds the draft to a record; it does not establish an external system's behavior.",
-                "Classify the original finding's exact claim using premise_status before judging the edit. "
-                "A conditional instruction specifies what follows if its condition holds; for a claim about an actual "
-                "workflow consequence, identify evidence that the condition is reachable. For a claimed textual "
-                "conflict, the incompatible requirements themselves can support the premise. "
-                "A different defensible criticism or a useful safeguard cannot establish the recorded finding. "
-                "For unresolved, return fact_to_verify: one concrete question in Chinese naming the missing fact. "
-                "For contradicted, return contradicting_evidence: identify the supplied evidence and what it rules out. "
-                "In both branches stop there: omit reason and recommendation. Root determines the disposition. "
-                "For supported, return recommendation and reason: explain what the edit improves and what it preserves or removes.",
-                "Direct textual evidence can establish a defect without a runtime test. "
-                "Distinguish uncertainty about the original defect from untested effectiveness of the proposed change.",
-                "When the premise is supported, choose the recommendation independently. A high score never requires a recommendation.",
-                "Use recommend only when all recommend_minimums are satisfied.",
+                "Return one judgment per finding_id. A no-draft item uses only assessment_for_no_draft. "
+                "An actual edit requires all eight integer scores and its premise-specific fields.",
+                "Judge the recorded claim before evaluating the edit. Text can establish a textual conflict. "
+                "An operational consequence requires a reachable trigger. An observed incident requires evidence from that run.",
+                "For unresolved premises name who can check, what to observe and which outcomes support or rule out the claim. "
+                "For contradicted premises identify the contrary evidence. Omit adoption recommendations for both.",
+                "For a supported premise with an actual edit give your independent recommendation and reason. "
+                "For needs-user-decision identify the owner's choice. Use recommend only when all minimums are met. "
+                "High scores do not require adoption. Runtime effectiveness remains unverified.",
             ],
             "prohibitions": _CHILD_PROHIBITIONS + ["do not revise the draft or assert runtime effectiveness"],
         }
     else:
         raise WorkflowStateError("unsupported child role")
     canonical = {
-        "contract_version": {"reviewer": "tui-child-contract/v13", "proposer": "tui-child-contract/v8",
-                             "proposal-assessor": "tui-child-contract/v10"}[role],
+        "contract_version": {"reviewer": "tui-child-contract/v13", "proposer": "tui-child-contract/v9",
+                             "proposal-assessor": "tui-child-contract/v13"}[role],
         "output_mode": "exactly-one-json-object",
         **body,
     }
@@ -390,7 +407,7 @@ def _batch_item_for_run(store: StateStore, project_root: Path, run_id: str) -> d
 
 
 def _read_current_artifact(project_root: Path, relative_path: str, expected_hash: str) -> tuple[Path, str]:
-    resolved, raw = _read_current_artifact_bytes(project_root, relative_path)
+    resolved, raw = read_current_artifact_bytes(project_root, relative_path)
     if hashlib.sha256(raw).hexdigest() != expected_hash:
         raise SnapshotStaleError("artifact snapshot differs from the accepted run")
     try:
@@ -401,11 +418,11 @@ def _read_current_artifact(project_root: Path, relative_path: str, expected_hash
 
 def observe_current_artifact_snapshot(project_root: Path, relative_path: str) -> str:
     """Return the current bytes digest after the same safe path checks as a handoff."""
-    _, raw = _read_current_artifact_bytes(project_root, relative_path)
+    _, raw = read_current_artifact_bytes(project_root, relative_path)
     return hashlib.sha256(raw).hexdigest()
 
 
-def _read_current_artifact_bytes(project_root: Path, relative_path: str) -> tuple[Path, bytes]:
+def read_current_artifact_bytes(project_root: Path, relative_path: str) -> tuple[Path, bytes]:
     parts = relative_path.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise WorkflowStateError("Batch member path is invalid")
@@ -494,7 +511,7 @@ def build_proposal_handoff(store: StateStore, project_root: Path, run_id: str) -
         "open_finding_ids": [finding["finding_id"] for finding in validated_findings],
         "validated_findings": validated_findings,
         "required_target_invariant_by_finding": required_target_invariant_by_finding,
-        "proposal_draft_schema": "proposal-draft/v2",
+        "proposal_draft_schema": DRAFT_SCHEMA,
         "final_proposal_schema": "patch-proposal-result/v6",
     }
 
@@ -581,16 +598,27 @@ def _wire_items(result, schema, fields, collection):
     return items
 
 
+def _require_outcome_reason(item, field, path):
+    if not isinstance(item[field], str) or not item[field].strip():
+        error = WorkflowValidationError("no-draft-reason-incomplete", "expected a nonempty explanation")
+        error.detail = {"field": f"{path}.{field}"}
+        raise error
+
+
 def bind_proposal_intent(result, handoff, proposer_thread):
     proposals = []
     assumptions = {f["finding_id"]: f["edit_assumption"] for f in handoff.get("validated_findings", [])
                    if f.get("edit_assumption")}
     for index, item in enumerate(_wire_items(result, PROPOSAL_INTENT, _INTENT_FIELDS, "proposals")):
-        _wire_fields(item, _INTENT_ITEM_FIELDS, f"result.proposals[{index}]")
+        no_draft = is_no_draft(item)
+        _wire_fields(item, _NO_DRAFT_FIELDS if no_draft else _INTENT_ITEM_FIELDS, f"result.proposals[{index}]")
         key = item["finding_id"]
         mapping = handoff["required_target_invariant_by_finding"]
         if not isinstance(key, str) or key not in mapping:
             raise WorkflowValidationError("finding-reference-invalid", "unknown finding in this member")
+        if no_draft:
+            proposals.append(dict(item))
+            continue
         extras = item["additional_target_invariants"]
         if not isinstance(extras, list) or any(not isinstance(v, str) or not v.strip() for v in extras):
             raise WorkflowValidationError("field-value-constraint", "invalid additional target invariants")
@@ -602,7 +630,7 @@ def bind_proposal_intent(result, handoff, proposer_thread):
                               causal_evidence_refs=[handoff["review_artifact_id"]],
                               authorization_basis=_DRAFT_LITERAL_FIELDS["authorization_basis"],
                               target_invariants=list(dict.fromkeys([mapping[key], *extras]))))
-    draft = dict(schema_version="proposal-draft/v2", phase_name="proposal-draft", proposer_id=proposer_thread,
+    draft = dict(schema_version=DRAFT_SCHEMA, phase_name="proposal-draft", proposer_id=proposer_thread,
                  summary=result["summary"], no_target_write_attestation=result["no_target_write_attestation"],
                  base_snapshot_hash=handoff["snapshot_hash"], review_artifact_id=handoff["review_artifact_id"],
                  proposals=proposals)
@@ -612,6 +640,7 @@ def bind_proposal_intent(result, handoff, proposer_thread):
 def bind_assessment_judgment(result, handoff, assessor_thread):
     assessments = []
     reasons = {}
+    undrafted = {p["finding_id"] for p in handoff["proposal_draft"]["proposals"] if is_no_draft(p)}
     for index, item in enumerate(_wire_items(result, ASSESSMENT_JUDGMENT, _JUDGMENT_FIELDS, "assessments")):
         path = f"result.assessments[{index}]"
         premise = item.get("premise_status") if isinstance(item, dict) else None
@@ -620,28 +649,45 @@ def bind_assessment_judgment(result, handoff, assessor_thread):
             error.detail = {"field": f"{path}.premise_status"}
             raise error
         evidence_field, root_decision = _PREMISE_RULES[premise]
-        fields = _JUDGMENT_COMMON_FIELDS | {evidence_field}
+        key = item.get("finding_id")
+        if not isinstance(key, str) or key in reasons:
+            raise WorkflowValidationError("assessment-finding-reference-invalid", "invalid or duplicate finding ID")
+        no_draft = key in undrafted
+        fields = (_NO_DRAFT_JUDGMENT_FIELDS if no_draft else _JUDGMENT_COMMON_FIELDS) | {evidence_field}
+        if premise == "unresolved" and "fact_check" in item:
+            request = item["fact_check"]
+            if not isinstance(request, dict) or not (
+                request in ({"kind": "setup-preview-order"}, {"kind": "review-groups"})
+                or (set(request) == {"kind", "key"} and request["kind"] == "json-key"
+                    and isinstance(request["key"], str) and 0 < len(request["key"]) <= 128)
+            ):
+                raise WorkflowValidationError("invalid-fact-check", "unknown read-only check or invalid arguments")
+            fields.add("fact_check")
         # A redundant known enum is audit data only when the root owns the decision.
-        if root_decision is None or "recommendation" in item:
+        if not no_draft and (root_decision is None or "recommendation" in item):
             fields.add("recommendation")
         _wire_fields(item, fields, path)
         if "recommendation" in item and item["recommendation"] not in _ASSESSMENT_RECOMMENDATIONS:
             error = WorkflowValidationError("assessment-recommendation-invalid", "unknown recommendation")
             error.detail = {"field": f"{path}.recommendation"}
             raise error
-        key = item["finding_id"]
-        if not isinstance(key, str) or key in reasons:
-            raise WorkflowValidationError("assessment-finding-reference-invalid", "invalid or duplicate finding ID")
         if not isinstance(item[evidence_field], str) or not item[evidence_field].strip():
             error = WorkflowValidationError("assessment-reasons-incomplete", "expected evidence for the premise")
             error.detail = {"field": f"{path}.{evidence_field}"}
             raise error
         reasons[key] = item[evidence_field]
+        if no_draft:
+            if item["drafting_status"] not in _DRAFTING_CHOICES[premise]:
+                raise WorkflowValidationError("invalid-drafting-status", "draftability does not match premise status")
+            _require_outcome_reason(item, "drafting_reason", path)
+            assessments.append(dict(finding_id=key, assessor_id=assessor_thread, evidence_refs=[handoff["review_artifact_id"]],
+                                    premise_status=premise, drafting_status=item["drafting_status"], drafting_reason=item["drafting_reason"]))
+            continue
         recommendation = root_decision if root_decision is not None else item["recommendation"]
         assessments.append(dict(finding_id=key, assessor_id=assessor_thread, scores=item["scores"],
                                 total_score=scorecard_total(item["scores"]), recommendation=recommendation,
                                 evidence_refs=[handoff["review_artifact_id"]], runtime_effectiveness="unverified"))
-    assessment = dict(schema_version="proposal-assessment/v1", phase_name="proposal-assessment",
+    assessment = dict(schema_version=ASSESSMENT_SCHEMA, phase_name="proposal-assessment",
                       assessor_id=assessor_thread, draft_sha256=handoff["draft_sha256"],
                       base_snapshot_hash=handoff["snapshot_hash"], review_artifact_id=handoff["review_artifact_id"],
                       assessments=assessments)
@@ -649,9 +695,9 @@ def bind_assessment_judgment(result, handoff, assessor_thread):
 
 
 def materialize_proposal_draft(draft: dict[str, Any], handoff: dict[str, Any]) -> dict[str, Any]:
-    """Validate v2 edit intent and deterministically attach a human-only diff."""
+    """Validate every finding outcome and render the edits from their bound snapshot."""
     value = _require_exact_fields(draft, _DRAFT_FIELDS, message="proposal draft has unexpected or missing fields")
-    if value["schema_version"] != "proposal-draft/v2" or value["phase_name"] != "proposal-draft":
+    if value["schema_version"] not in ("proposal-draft/v2", DRAFT_SCHEMA) or value["phase_name"] != "proposal-draft":
         raise WorkflowValidationError("unsupported-schema-or-phase", "proposal draft has an unsupported schema or phase")
     if not isinstance(value["proposer_id"], str) or not value["proposer_id"].strip():
         raise WorkflowValidationError("field-value-constraint", "proposal draft proposer_id is required")
@@ -684,7 +730,9 @@ def materialize_proposal_draft(draft: dict[str, Any], handoff: dict[str, Any]) -
     seen: set[str] = set()
     occupied_source_spans: list[tuple[int, int]] = []
     for position, proposal in enumerate(proposals):
-        item = _require_exact_fields(proposal, _DRAFT_PROPOSAL_FIELDS, message="proposal draft item has unexpected or missing fields")
+        no_draft = value["schema_version"] == DRAFT_SCHEMA and is_no_draft(proposal)
+        item = _require_exact_fields(proposal, _NO_DRAFT_FIELDS if no_draft else _DRAFT_PROPOSAL_FIELDS,
+                                     message="proposal draft item has unexpected or missing fields")
         if not isinstance(item["finding_id"], str) or not item["finding_id"].strip():
             raise WorkflowValidationError("field-value-constraint", "proposal draft finding_id is required")
         finding_id = item["finding_id"]
@@ -693,6 +741,10 @@ def materialize_proposal_draft(draft: dict[str, Any], handoff: dict[str, Any]) -
         seen.add(finding_id)
         if finding_id not in expected_ids:
             raise WorkflowValidationError("finding-reference-invalid", "proposal draft references a finding absent from the handoff")
+        if no_draft:
+            for field in ("missing_evidence", "drafting_impact"):
+                _require_outcome_reason(item, field, f"result.proposals[{position}]")
+            continue
         if item.get("causal_evidence_refs") != [handoff["review_artifact_id"]]:
             raise WorkflowValidationError("evidence-binding-mismatch", "proposal draft evidence must bind exactly the accepted review artifact")
         if item["authorization_basis"] != _DRAFT_LITERAL_FIELDS["authorization_basis"]:
@@ -748,6 +800,8 @@ def _validate_materialized_proposal_draft(draft: dict[str, Any], handoff: dict[s
     value = _require_exact_fields(draft, _DRAFT_FIELDS, message="materialized proposal draft has unexpected or missing fields")
     source = deepcopy(value)
     for item in source["proposals"]:
+        if is_no_draft(item):
+            continue
         if not isinstance(item, dict) or set(item) != _MATERIALIZED_DRAFT_PROPOSAL_FIELDS:
             raise WorkflowValidationError("field-set-mismatch", "materialized proposal draft item has unexpected or missing fields")
         del item["unified_diff"]
@@ -761,7 +815,7 @@ def _coerce_materialized_proposal_draft(draft: dict[str, Any], handoff: dict[str
     source_field_sets = [
         set(item) for item in draft.get("proposals", []) if isinstance(item, dict)
     ] if isinstance(draft, dict) else []
-    if source_field_sets and all(fields == _DRAFT_PROPOSAL_FIELDS for fields in source_field_sets):
+    if source_field_sets and all(fields in (_DRAFT_PROPOSAL_FIELDS, _NO_DRAFT_FIELDS) for fields in source_field_sets):
         return materialize_proposal_draft(draft, handoff)
     _validate_materialized_proposal_draft(draft, handoff)
     return draft
@@ -784,7 +838,7 @@ def validate_proposal_assessment(assessment: dict[str, Any], draft: dict[str, An
     """Validate independent assessment output for exactly one proposal draft."""
     _validate_materialized_proposal_draft(draft, handoff)
     value = _require_exact_fields(assessment, _ASSESSMENT_FIELDS, message="proposal assessment has unexpected or missing fields")
-    if value["schema_version"] != "proposal-assessment/v1" or value["phase_name"] != "proposal-assessment":
+    if value["schema_version"] not in ("proposal-assessment/v1", ASSESSMENT_SCHEMA) or value["phase_name"] != "proposal-assessment":
         raise WorkflowStateError("proposal assessment has an unsupported schema or phase")
     assessor_id = _require_nonempty_string(value["assessor_id"], message="proposal assessment assessor_id is required")
     if assessor_id == draft["proposer_id"]:
@@ -795,18 +849,31 @@ def validate_proposal_assessment(assessment: dict[str, Any], draft: dict[str, An
     entries = value["assessments"]
     if not isinstance(entries, list) or not entries:
         raise WorkflowStateError("proposal assessment must cover every draft finding")
-    expected_ids = {item["finding_id"] for item in draft["proposals"]}
+    outcomes = {item["finding_id"]: item for item in draft["proposals"]}
     seen: set[str] = set()
     for entry in entries:
-        item = _require_exact_fields(entry, _ASSESSMENT_ITEM_FIELDS, message="proposal assessment item has unexpected or missing fields")
+        finding_id = entry.get("finding_id") if isinstance(entry, dict) else None
+        no_draft = isinstance(finding_id, str) and is_no_draft(outcomes.get(finding_id))
+        if no_draft and value["schema_version"] != ASSESSMENT_SCHEMA:
+            raise WorkflowStateError("no-draft assessment requires the current schema")
+        fields = _BOUND_NO_DRAFT_FIELDS if no_draft else _ASSESSMENT_ITEM_FIELDS
+        item = _require_exact_fields(entry, fields, message="proposal assessment item has unexpected or missing fields")
         finding_id = _require_nonempty_string(item["finding_id"], message="proposal assessment finding_id is required")
         if finding_id in seen:
             raise WorkflowStateError("proposal assessment may contain only one item per finding")
         seen.add(finding_id)
-        if finding_id not in expected_ids:
+        if finding_id not in outcomes:
             raise WorkflowStateError("proposal assessment references a finding absent from the draft")
-        _validate_assessment_item(item, handoff, str(draft["proposer_id"]), assessor_id)
-    if seen != expected_ids:
+        item_assessor = handoff.get("reassessment_threads", {}).get(finding_id, assessor_id)
+        if no_draft:
+            if (item["assessor_id"] != item_assessor or item_assessor == draft["proposer_id"]
+                    or item["evidence_refs"] != [handoff["review_artifact_id"]]
+                    or item["drafting_status"] not in _DRAFTING_CHOICES.get(item["premise_status"], ())):
+                raise WorkflowStateError("invalid assessment of a no-draft outcome")
+            _require_nonempty_string(item["drafting_reason"], message="independent drafting reason required")
+            continue
+        _validate_assessment_item(item, handoff, str(draft["proposer_id"]), item_assessor)
+    if seen != outcomes.keys():
         raise WorkflowStateError("proposal assessment must cover exactly the draft findings")
 
 
@@ -823,19 +890,21 @@ def build_proposal_assessment_handoff(draft: dict[str, Any], handoff: dict[str, 
         "proposer_id": draft["proposer_id"],
         "proposal_draft": draft,
         "validated_findings": handoff["validated_findings"],
-        "assessment_schema": "proposal-assessment/v1",
+        "assessment_schema": ASSESSMENT_SCHEMA,
     }
 
 
 def compose_assessed_v6_proposal(
     draft: dict[str, Any], assessment: dict[str, Any], handoff: dict[str, Any],
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """Compose a final v6 record only after both internal contracts validate."""
     draft = _coerce_materialized_proposal_draft(draft, handoff)
     validate_proposal_assessment(assessment, draft, handoff)
     assessments = {item["finding_id"]: item for item in assessment["assessments"]}
     proposals = []
     for proposal in draft["proposals"]:
+        if is_no_draft(proposal):
+            continue
         item = {
             key: deepcopy(proposal[key])
             for key in (
@@ -850,6 +919,8 @@ def compose_assessed_v6_proposal(
             if key != "finding_id"
         }
         proposals.append(item)
+    if not proposals:
+        return None
     return {
         "schema_version": "6.0",
         "phase_name": "patch-proposal",

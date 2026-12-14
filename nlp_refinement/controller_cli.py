@@ -12,13 +12,14 @@ import sqlite3
 from typing import Any
 
 from nlp_refinement.batch_workflow import run_batch
-from nlp_refinement.codex_exec import TurnError
+from nlp_refinement import premise_verification
+from nlp_refinement.codex_exec import TurnError, canonical, decode, digest, safe_strings
 from nlp_refinement.reports import report_roles, reports
 from nlp_refinement.artifact_inventory import scan_artifact_inventory
 from nlp_refinement.controller_lock import ControllerAlreadyRunning, exclusive
 from nlp_refinement.refine import default_state_root, now_epoch, project_identity, project_key
 from nlp_refinement.state_store import LEDGER_SCHEMA_VERSION, StateStore, StateStoreError
-from nlp_refinement.tui_workflow import find_resumable_batches, workflow_disposition
+from nlp_refinement.tui_workflow import find_resumable_batches, is_no_draft, workflow_disposition
 from nlp_refinement.version import CLI_VERSION
 
 
@@ -94,10 +95,10 @@ def _observe_restricted(store: StateStore, root: Path, inventory: dict[str, Any]
         )
 
 
-def _create_batch(store: StateStore, root: Path) -> dict[str, Any]:
+def _create_batch(store: StateStore, root: Path, *, only_path=None) -> dict[str, Any]:
     inventory = scan_artifact_inventory(root)
     _observe_restricted(store, root, inventory)
-    selected = list(inventory["auto"])
+    selected = [entry for entry in inventory["auto"] if only_path is None or entry["relative_path"] == only_path]
     if not selected:
         return {"disposition": "NO_AUTO_ARTIFACTS", "inventory": inventory}
     identity, identity_mode = project_identity(root, None)
@@ -138,6 +139,72 @@ def _create_batch(store: StateStore, root: Path) -> dict[str, Any]:
     return {"disposition": "BATCH_CREATED", "batch": batch, "restricted": inventory["restricted"]}
 
 
+def prepare_cross_followup(store, root, project, args, resumable):
+    original = store.get_batch(args.recheck)
+    if original["project_key"] != project:
+        raise ControllerInputError("PROJECT_MISMATCH")
+    pending = [(m, c) for m in original["items"] if m["member_status"] == "ACTIVE"
+               for c in store.phase_record(m["child_run_id"], "cross-file-checks") or []
+               if c["verdict"] == "insufficient" and c.get("candidate")
+               and (not args.candidate or c["candidate_fingerprint"] == args.candidate)]
+    if len(pending) != 1:
+        return {"disposition": "CHOOSE_PENDING_CANDIDATE" if pending else "NO_RECHECKABLE_CANDIDATE",
+                "candidates": [c["candidate_fingerprint"] for _, c in pending]}
+    member, check = pending[0]
+    snapshots = {source["relative_path"]: source["snapshot_hash"] for source in check["sources"]}
+    if not premise_verification.sources_current(root, {"source_snapshots": snapshots}):
+        return {"disposition": "CANDIDATE_SNAPSHOT_CHANGED"}
+    if args.evidence:
+        path = args.evidence.resolve(strict=True)
+        if path.is_relative_to(root) or not path.is_file() or path.stat().st_size > 32_000:
+            raise ControllerInputError("USE_OWNER_LOCAL_EVIDENCE_RECEIPT")
+        with path.open("rb") as stream:
+            raw = stream.read(32_001)
+        if len(raw) > 32_000:
+            raise ControllerInputError("EVIDENCE_RECEIPT_TOO_LARGE")
+        receipt = decode(raw)
+        safe_strings(receipt)
+        fields = {"schema", "candidate_fingerprint", "batch_id", "conditions", "observed", "source_snapshots"}
+        if (not isinstance(receipt, dict) or set(receipt) != fields or receipt["schema"] != "cross-observation/v1"
+                or receipt["batch_id"] != original["batch_id"] or receipt["candidate_fingerprint"] != check["candidate_fingerprint"]
+                or not all(isinstance(receipt[k], str) and receipt[k].strip() for k in ("conditions", "observed"))):
+            raise ControllerInputError("INVALID_EVIDENCE_RECEIPT")
+        expected = set(snapshots)
+        if check["gap"]["kind"] == "diagnostic-lookup":
+            expected.add("scripts/nlp_refinement_runtime_diagnose.py")
+        hashes = receipt["source_snapshots"]
+        if (not isinstance(hashes, dict) or set(hashes) != expected or any(hashes[k] != h for k, h in snapshots.items())
+                or not premise_verification.sources_current(root, receipt)):
+            raise ControllerInputError("EVIDENCE_RECEIPT_SNAPSHOT_MISMATCH")
+        observation = {"kind": check["gap"]["kind"], "scope": "owner-attested observation for the stated conditions only",
+                       "conditions": receipt["conditions"], "observed": receipt["observed"], "source_snapshots": hashes}
+    else:
+        observation = premise_verification.cross_observation(root, check["gap"], check["sources"])
+    if not observation or observation == check.get("observation"):
+        return {"disposition": "NO_NEW_EVIDENCE", "gap": check["gap"]}
+    key = digest(canonical([args.recheck, check["candidate_fingerprint"], observation]).encode())
+    existing = store.phase_record(member["child_run_id"], "cross-followup:" + key)
+    if existing:
+        disposition = "RESUME_REQUIRED" if existing["batch_id"] in resumable else "ALREADY_RECHECKED"
+        return {"disposition": disposition, "batch_id": existing["batch_id"]}
+    if resumable:
+        return {"disposition": "RESUME_REQUIRED", "candidates": resumable}
+    with store.phase_transaction():
+        prepared = _create_batch(store, root, only_path=member["relative_path"])
+        if prepared["disposition"] != "BATCH_CREATED":
+            return prepared
+        batch = prepared["batch"]
+        item, = batch["items"]
+        if item["snapshot_hash"] != member["snapshot_hash"]:
+            raise ControllerInputError("CANDIDATE_SNAPSHOT_CHANGED")
+        store.save_phase(item["child_run_id"], "cross-followup",
+                         {"original_batch": args.recheck, "check": check, "observation": observation})
+        store.save_phase(member["child_run_id"], "cross-followup:" + key, {"batch_id": batch["batch_id"]})
+        store.phase_event(batch["batch_id"], "recheck-created", {"original_batch": args.recheck,
+                          "candidate_fingerprint": check["candidate_fingerprint"]}, now_epoch())
+    return prepared
+
+
 def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]:
     run_id = str(item["child_run_id"])
     run = store.get_run(run_id)
@@ -175,16 +242,32 @@ def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]
     locations = store.phase_record(run_id, "reviewer") or {}
     draft = store.phase_record(run_id, "proposer")
     independent = store.phase_record(run_id, "proposal-assessor")
-    edits = {p["finding_id"]: p for p in (draft or {}).get("proposals", [])}
+    outcomes = {p["finding_id"]: p for p in (draft or {}).get("proposals", [])}
+    judgments = {p["finding_id"]: p for p in (independent or {}).get("assessment", {}).get("assessments", [])}
     origins = store.phase_record(run_id, "review-evidence") or {}
     checks = store.phase_record(run_id, "cross-file-checks") or []
+    verification = store.phase_record(run_id, "premise-verification") or {}
     rendered_findings: list[dict[str, Any]] = []
     for finding in findings:
+        key = finding["finding_id"]
+        edit = outcomes.get(key)
+        no_draft = {}
+        if is_no_draft(edit):
+            no_draft = {k: edit[k] for k in ("missing_evidence", "drafting_impact")}
+            if key in judgments:
+                no_draft.update({k: judgments[key][k] for k in ("drafting_status", "drafting_reason")})
+            edit = None
+        check = verification.get(key, {})
+        if check.get("outcome") in {"unresolved", "contradicted"}:
+            if no_draft:
+                verification[key] = dict(check, no_draft=no_draft)
+            continue
         source = review_by_fingerprint.get(str(finding["fingerprint"]), {})
         proposed = proposals_by_finding.get(str(finding["finding_id"]))
         assessment = proposed.get("assessment") if isinstance(proposed, dict) else None
         rendered_findings.append({
             "finding_id": finding["finding_id"],
+            "fingerprint": finding["fingerprint"],
             "severity": finding["origin_severity"],
             "gate": finding["effective_gate"],
             "status": finding["status"],
@@ -193,7 +276,8 @@ def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]
             "statement": source.get("statement"),
             "evidence": source.get("evidence"),
             "recommendation": source.get("recommendation"),
-            "suggested_edit": edits.get(finding["finding_id"]),
+            "suggested_edit": edit,
+            **({"no_draft": no_draft} if no_draft else {}),
             "assessment_reason": (independent or {}).get("reasons", {}).get(finding["finding_id"]),
             "proposal": None if proposed is None else {
                 "rationale": proposed.get("rationale"),
@@ -207,11 +291,16 @@ def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]
             },
         })
     disposition = workflow_disposition(run, findings, artifacts)
+    review_summary = review_result.get("summary")
+    if len(rendered_findings) != len(findings):
+        pending_count = sum(check["outcome"] == "unresolved" for check in verification.values())
+        review_summary = f"列入本批问题清单 {len(rendered_findings)} 项，待核实 {pending_count} 项。"
     dependency = None
     if disposition == "BLOCKED":
         dependency = next((e["payload"]["dependency"] for e in reversed(store.list_events(run_id))
                            if e["event_type"] == "controller-preflight-failure" and "dependency" in e["payload"]), None)
     return {
+        **({"premise_verification": verification} if verification else {}),
         **({"changed_evidence_source": dependency} if dependency else {}),
         **({"cross_file_checks": checks} if checks else {}),
         "relative_path": item["relative_path"],
@@ -222,12 +311,12 @@ def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]
         "records": {"review": review_result or None, "proposal": draft, "assessment": independent},
         "review": {
             "artifact_id": None if review is None else review["artifact_id"],
-            "summary": review_result.get("summary"),
-            "finding_count": len(findings),
+            "summary": review_summary,
+            "finding_count": len(rendered_findings),
         },
         "proposal": {
             "artifact_id": None if proposal is None else proposal["artifact_id"],
-            "proposal_count": len(proposals_by_finding),
+            "proposal_count": sum(item["proposal"] is not None for item in rendered_findings),
         },
         "findings": rendered_findings,
     }
@@ -246,6 +335,22 @@ def batch_view(store, batch_id, *, write=False, listing_only=False):
         return _batch_view(store, store.get_batch(batch_id), write, listing_only)
 
 
+def _label_findings(summaries, events):
+    decisions = {}
+    for event in events:
+        if event["event_type"] == "phase-accepted" and event["payload"].get("role") == "proposal-assessor":
+            decisions.update(event["payload"].get("assessment_decisions_by_run", {}))
+    number = 0
+    for member in summaries:
+        by_finding = decisions.get(member["run_id"], {})
+        for finding in member["findings"]:
+            number += 1
+            scope = "跨文件" if finding.get("cross_file_reason") else "单文件"
+            key = finding["finding_id"]
+            finding["heading_prefix"] = f"第 {number} 项 · {finding['severity']} · {scope} · {key}"
+            finding["assessment_premise_status"] = by_finding.get(key, {}).get("premise_status")
+
+
 def _batch_view(store, batch, write, listing_only):
     summaries = _batch_summaries(store, batch)
     dispositions = {item["disposition"] for item in summaries}
@@ -258,10 +363,14 @@ def _batch_view(store, batch, write, listing_only):
         status = "RUNNING"
     row = {"batch_id": batch["batch_id"], "workflow_status": status,
            "created_local": datetime.fromtimestamp(batch["created_at"]).isoformat(" ", timespec="minutes")}
+    followup = next((e["payload"] for e in events if e["event_type"] == "recheck-created"), None)
+    if followup:
+        row["recheck"] = followup
     if listing_only:
         return row
     roles = report_roles(summaries)
     links = reports(store.database_path.parent, batch["batch_id"], summaries, roles, write=write)
+    _label_findings(summaries, events)
     for summary in summaries:
         del summary["records"]
     rejection = {}
@@ -280,11 +389,19 @@ def _batch_view(store, batch, write, listing_only):
     accepted_reviews = [e["payload"] for e in events if e["event_type"] == "phase-accepted"
                         and e["payload"].get("packet_version") == "batch-exec/v4"]
     groups = [sorted(b["artifact_relative_path"] for b in r["member_bindings"].values()) for r in accepted_reviews]
-    unresolved = [{"relative_path": item["relative_path"], "reason": check["reason"]}
+    unresolved = [{"relative_path": item["relative_path"], "reason": check["reason"],
+                   "candidate_fingerprint": check["candidate_fingerprint"], **({"gap": check["gap"]} if check.get("gap") else {})}
                   for item in summaries for check in item.get("cross_file_checks", []) if check["verdict"] == "insufficient"]
-    coverage = {"accepted_review_groups": groups, "split_across_groups": len(groups) > 1,
+    split = len(groups) > 1
+    pending = [{"relative_path": m["relative_path"], "finding_id": key, "fact_to_verify": check["fact_to_verify"],
+                **({"no_draft": check["no_draft"]} if "no_draft" in check else {})}
+               for m in summaries for key, check in m.pop("premise_verification", {}).items()
+               if check["outcome"] == "unresolved"]
+    coverage = {"accepted_review_groups": groups, "split_across_groups": split,
+                "notice": f"已审文件分成 {len(groups)} 组。不同组的文件没有放在一起比较。" if split else None,
                 "unresolved_candidates": unresolved}
-    return {**rejection, **row, "cross_file_coverage": coverage, "status": batch["status"], "review_counts": counts,
+    return {**rejection, **row, "pending_verification": pending,
+            "cross_file_coverage": coverage, "status": batch["status"], "review_counts": counts,
             "artifact_summaries": summaries, "report_roles": roles, "reports": links, "last_event": last}
 
 
@@ -295,6 +412,9 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("runtime-identity", help="report the machine-readable controller interface without creating state")
     start = commands.add_parser("start", help="create and drain a Batch for the invocation cwd")
+    start.add_argument("--recheck", metavar="BATCH_ID", help="Recheck a saved cross-file candidate with new evidence")
+    start.add_argument("--candidate", help="Select a pending candidate by its recorded fingerprint")
+    start.add_argument("--evidence", type=Path, help="Explicit owner-local cross-observation/v1 receipt for this recheck")
     start.add_argument("--output", choices=OUTPUT_MODES, default="jsonl")
     resume = commands.add_parser("resume", help="drain the one resumable Batch for the invocation cwd")
     resume.add_argument("batch_id", nargs="?")
@@ -353,11 +473,14 @@ def main(argv: list[str] | None = None) -> int:
             candidates = find_resumable_batches(store, root)
             restricted = []
             if args.command == "start":
-                if len(candidates) > 1:
+                if not args.recheck and len(candidates) > 1:
                     raise ControllerInputError("MULTIPLE_RESUMABLE_BATCHES")
-                if candidates:
+                if not args.recheck and candidates:
                     raise ControllerInputError("RESUME_REQUIRED")
-                prepared = _create_batch(store, root)
+                if (args.candidate or args.evidence) and not args.recheck:
+                    raise ControllerInputError("RECHECK_BATCH_REQUIRED")
+                prepared = (prepare_cross_followup(store, root, project_key(identity), args, candidates)
+                            if args.recheck else _create_batch(store, root))
                 if prepared["disposition"] != "BATCH_CREATED":
                     _output(prepared)
                     return 0

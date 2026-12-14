@@ -8,6 +8,7 @@ It performs no installation until the caller supplies the confirmed plan digest 
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import io
 import json
@@ -15,6 +16,7 @@ import os
 from pathlib import Path
 import shutil
 import site
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -65,10 +67,15 @@ def _is_sha256(value: object) -> bool:
 
 
 def _is_https(url: object) -> bool:
-    if not isinstance(url, str):
+    if not isinstance(url, str) or any(char.isspace() for char in url):
         return False
-    parsed = urlparse(url)
-    return parsed.scheme == "https" and bool(parsed.netloc) and not parsed.username and not parsed.password
+    try:
+        parsed = urlparse(url)
+        # Accessing port validates its syntax and range in urllib.
+        _ = parsed.port
+        return parsed.scheme == "https" and bool(parsed.hostname) and parsed.username is None
+    except ValueError:
+        return False
 
 
 def _download(url: str, max_bytes: int) -> bytes:
@@ -87,10 +94,25 @@ def _download(url: str, max_bytes: int) -> bytes:
     return bytes(received)
 
 
+def read_json_object(path: Path) -> dict:
+    """Read a Plugin-owned input and give a file-specific error without echoing its contents."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as error:
+        raise ValueError(f"Cannot read {path}: {error.strerror}.") from error
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path} contains invalid UTF-8.") from error
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{path} contains invalid JSON at line {error.lineno}, column {error.colno}.") from error
+    if not isinstance(payload, dict):
+        raise ValueError(f"{path} must contain a JSON object.")
+    return payload
+
+
 def _read_plugin(plugin_manifest: Path) -> tuple[str, str] | None:
     try:
-        payload = json.loads(plugin_manifest.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        payload = read_json_object(plugin_manifest)
+    except ValueError:
         return None
     name, version = payload.get("name"), payload.get("version")
     if not isinstance(name, str) or not isinstance(version, str):
@@ -185,12 +207,13 @@ def _run_command(command: list[str]) -> None:
     subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
 
 
-def _read_runtime_identity(executable: Path) -> Mapping[str, Any]:
+def _read_runtime_identity(executable: Path, *, timeout: float | None = None) -> Mapping[str, Any]:
     completed = subprocess.run(
         [str(executable), "runtime-identity"],
         check=True,
         capture_output=True,
         text=True,
+        timeout=timeout,
     )
     decoded = json.loads(completed.stdout)
     if not isinstance(decoded, dict):
@@ -198,41 +221,99 @@ def _read_runtime_identity(executable: Path) -> Mapping[str, Any]:
     return decoded
 
 
-def _identity_is_compatible(identity: Mapping[str, Any], *, executable: Path, version: str) -> bool:
-    try:
-        reported_executable = Path(str(identity["executable"])).resolve(strict=True)
-    except (KeyError, OSError, TypeError, ValueError):
-        return False
-    commands = identity.get("commands")
-    return (
-        identity.get("schema_version") == "nlp-refinement-runtime-identity/v1"
-        and identity.get("distribution_name") == PACKAGE_NAME
-        and identity.get("distribution_version") == version
-        and identity.get("interface_version") == TUI_NATIVE_INTERFACE
-        and isinstance(commands, list)
-        and tuple(commands) == TUI_NATIVE_SUBCOMMANDS
-        and reported_executable == executable.resolve()
-        and identity.get("no_model_call_attestation") is True
-        and identity.get("no_target_write_attestation") is True
-    )
+def identity_mismatch(identity: Mapping[str, Any], *, executable: Path, version: str,
+                      controller: bool) -> dict[str, object] | None:
+    """Return the first failed identity requirement shared by setup, diagnosis and post-install."""
+    expected = {
+        "schema_version": ("nlp-refinement-controller-runtime-identity/v1" if controller
+                           else "nlp-refinement-runtime-identity/v1"),
+        "distribution_name": PACKAGE_NAME,
+        "distribution_version": version,
+        "interface_version": CONTROLLER_INTERFACE if controller else TUI_NATIVE_INTERFACE,
+        "commands": list(CONTROLLER_SUBCOMMANDS if controller else TUI_NATIVE_SUBCOMMANDS),
+        "no_target_write_attestation": True,
+    }
+    if not controller:
+        expected["no_model_call_attestation"] = True
+    for field, required in expected.items():
+        observed = identity.get(field)
+        if type(observed) is not type(required) or observed != required:
+            return {"field": field, "expected": required, "observed": observed}
+
+    reported = identity.get("executable")
+    if isinstance(reported, str) and Path(reported).is_absolute():
+        try:
+            if Path(reported).resolve(strict=True) == executable.resolve(strict=True):
+                return None
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return {"field": "executable", "expected": str(executable), "observed": reported}
 
 
-def _controller_identity_is_compatible(identity: Mapping[str, Any], *, executable: Path, version: str) -> bool:
+def resolved_runtime_paths(selected: str | Path) -> dict[str, Path]:
+    controller = Path(selected).resolve(strict=True)
+    return {"nlp-refinement-controller": controller, "nlp-refinement": controller.parent / "nlp-refinement"}
+
+
+def selection_file() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    if not base.is_absolute():
+        base = Path.home() / ".config"
+    return base / PACKAGE_NAME / "runtime.json"
+
+
+def selected_controller(version: str) -> Path | None:
+    path = selection_file()
     try:
-        reported_executable = Path(str(identity["executable"])).resolve(strict=True)
-    except (KeyError, OSError, TypeError, ValueError):
-        return False
-    commands = identity.get("commands")
-    return (
-        identity.get("schema_version") == "nlp-refinement-controller-runtime-identity/v1"
-        and identity.get("distribution_name") == PACKAGE_NAME
-        and identity.get("distribution_version") == version
-        and identity.get("interface_version") == CONTROLLER_INTERFACE
-        and isinstance(commands, list)
-        and tuple(commands) == CONTROLLER_SUBCOMMANDS
-        and reported_executable == executable.resolve()
-        and identity.get("no_target_write_attestation") is True
-    )
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError(f"Expected an owner-only selection file: {path}")
+            raw = stream.read(32_769)
+            if len(raw) > 32_768:
+                raise ValueError(f"Invalid runtime selection in {path}")
+    except FileNotFoundError:
+        return None
+    record = json.loads(raw)
+    if not isinstance(record, dict) or record.get("schema") != 1:
+        raise ValueError(f"Invalid runtime selection in {path}")
+    selected = record.get("controller")
+    if not isinstance(selected, str) or not Path(selected).is_absolute() or "\x00" in selected:
+        raise ValueError(f"Invalid controller path in {path}")
+    if record.get("version") != version:
+        raise ValueError(f"Selected runtime {selected} was registered for {record.get('version')}, expected {version}")
+    controller = Path(selected)
+    if controller.resolve() != controller or command_hash(controller) != record.get("controller_sha256"):
+        raise ValueError(f"Selected controller has changed: {controller}")
+    return controller
+
+
+def command_hash(path: Path) -> str:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"Expected a regular controller executable: {path}")
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def remember_controller(controller: Path, version: str) -> None:
+    path = selection_file()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = path.parent.lstat()
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o022:
+        raise PermissionError(f"Unsafe selection directory: {path.parent}")
+    checksum = command_hash(controller)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            json.dump({"schema": 1, "controller": str(controller), "version": version,
+                       "controller_sha256": checksum}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def runtime_paths() -> dict[str, Path]:
@@ -241,10 +322,9 @@ def runtime_paths() -> dict[str, Path]:
     if selected is None:
         return {}
     try:
-        controller = Path(selected).resolve(strict=True)
-    except (OSError, RuntimeError):
+        return resolved_runtime_paths(selected)
+    except (OSError, RuntimeError, ValueError):
         return {}
-    return {"nlp-refinement-controller": controller, "nlp-refinement": controller.parent / "nlp-refinement"}
 
 
 def _user_scripts_dir() -> Path:
@@ -316,6 +396,7 @@ def run(
         "user_base": str(Path(site.getuserbase()).resolve()),
         "user_site": str(Path(site.getusersitepackages()).resolve()),
         "scripts_dir": str(expected_dir),
+        "plugin_default_controller": str(expected_dir / "nlp-refinement-controller"),
         "cli_version": version,
         "plugin_version": plugin[1],
         "package_name": PACKAGE_NAME,
@@ -344,9 +425,16 @@ def run(
     if wheel_filename is None:
         return _blocked("WHEEL_FILENAME_INCOMPATIBLE", completed=["release-manifest-verified", "wheel-verified"])
 
-    with tempfile.TemporaryDirectory(prefix="nlp-refinement-bootstrap-") as directory:
-        wheel_path = Path(directory) / wheel_filename
-        wheel_path.write_bytes(wheel_bytes)
+    with ExitStack() as staging:
+        try:
+            directory = staging.enter_context(tempfile.TemporaryDirectory(prefix="nlp-refinement-bootstrap-"))
+            wheel_path = Path(directory) / wheel_filename
+            wheel_path.write_bytes(wheel_bytes)
+        except OSError:
+            return {
+                **_blocked("WHEEL_STAGING_FAILED", completed=["release-manifest-verified", "wheel-verified"]),
+                "next_action": "pip has not started. Check free space and write access in the temporary directory, then preview again.",
+            }
         try:
             run_command([
                 executable,
@@ -369,49 +457,40 @@ def run(
             "missing_commands": missing_scripts,
             "next_action": "pip completed, but the expected user-site commands are absent. Inspect the Python user-site installation before retrying.",
         }
-    paths = runtime_paths()
-    mismatched = []
-    for name in release_commands:
-        try:
-            matches_install = name in paths and paths[name].resolve(strict=True) == (expected_dir / name).resolve(strict=True)
-        except (OSError, RuntimeError):
-            matches_install = False
-        if not matches_install:
-            mismatched.append(name)
-    if mismatched:
-        return {
-            **_blocked("CLI_PATH_MISMATCH", completed=["release-manifest-verified", "wheel-verified", "pip-installed"]),
-            "mismatched_commands": mismatched,
-            "next_action": "Select the installed controller on PATH and verify its sibling protocol CLI.",
-        }
-    controller_path = paths["nlp-refinement-controller"]
-    cli_path = paths["nlp-refinement"]
     try:
+        paths = resolved_runtime_paths(expected_dir / "nlp-refinement-controller")
+        controller_path = paths["nlp-refinement-controller"]
+        cli_path = paths["nlp-refinement"]
+        if not cli_path.samefile(expected_dir / "nlp-refinement"):
+            return _blocked("CLI_INSTALL_PAIR_MISMATCH", completed=["pip-installed"])
         identity = read_runtime_identity(cli_path)
         controller_identity = read_runtime_identity(controller_path)
     except Exception:
         return _blocked(
             "CLI_INTERFACE_MISMATCH",
-            completed=["release-manifest-verified", "wheel-verified", "pip-installed", "commands-visible"],
+            completed=["release-manifest-verified", "wheel-verified", "pip-installed", "installed-commands-present"],
         )
-    if not (
-        _identity_is_compatible(identity, executable=cli_path, version=version)
-        and _controller_identity_is_compatible(
-            controller_identity, executable=controller_path, version=version,
-        )
-    ):
+    if (identity_mismatch(identity, executable=cli_path, version=version, controller=False)
+            or identity_mismatch(controller_identity, executable=controller_path, version=version, controller=True)):
         return _blocked(
             "CLI_INTERFACE_MISMATCH",
-            completed=["release-manifest-verified", "wheel-verified", "pip-installed", "commands-visible"],
+            completed=["release-manifest-verified", "wheel-verified", "pip-installed", "installed-commands-present"],
         )
+    try:
+        remember_controller(controller_path, version)
+    except OSError as error:
+        return {**_blocked("RUNTIME_SELECTION_NOT_SAVED", completed=["pip-installed", "runtime-interface-verified"]),
+                "executable": str(controller_path), "selection_file": str(selection_file()),
+                "next_action": f"Save the verified installation with --select-controller after correcting {error.strerror}."}
     return {
         "status": "INSTALLED",
+        "executable": str(controller_path),
         "plan_sha256": plan_sha256,
         "cli_version": version,
         "plugin_version": plugin[1],
         "commands": list(release_commands),
         "interface_versions": [TUI_NATIVE_INTERFACE, CONTROLLER_INTERFACE],
-        "completed_stages": ["release-manifest-verified", "wheel-verified", "pip-installed", "commands-visible", "runtime-interface-verified"],
+        "completed_stages": ["release-manifest-verified", "wheel-verified", "pip-installed", "installed-commands-present", "runtime-interface-verified"],
     }
 
 

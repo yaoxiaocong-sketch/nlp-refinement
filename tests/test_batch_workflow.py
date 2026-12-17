@@ -18,7 +18,7 @@ def result_for(role, handoff):
                 "schema_version": "review-judgment/v3", "phase_name": "review", "reviewer_id": "reviewer-a",
                 "summary": "One finding.",
                 "findings": [{
-                    "origin_severity": "P1", "effective_gate": "blocking",
+                    "claim_kind": "textual", "origin_severity": "P1", "effective_gate": "blocking",
                     "invariant_id": "I-REVIEW", "last_probe": "probe", "statement": "Finding.",
                     "evidence": handoff["artifact_model_view"], "recommendation": "Propose a human-only change.",
                     "evidence_plane": "static", "category": "semantic_workflow",
@@ -58,6 +58,26 @@ def result_for(role, handoff):
         }
 
 
+def verifier_response(packet, verdict="supported"):
+    import secrets
+    if packet["version"] == "causal-check/v1":
+        from causal_fixture import proof_for
+        items = proof_for(packet, verdict)
+        return codex_exec.Final("audit-" + secrets.token_hex(8), json.dumps({"items": items}).encode())
+    items = {}
+    for key, candidate in packet["items"].items():
+        items[key] = {
+            "recheck":{"quote":"","result":""},
+            "quality":"accurate", "clarification":"", "discoveries":[], "gaps":[],
+            "kind": "textual", "reachability": "not-applicable", "protection": "absent",
+            "consequence": "supported", "verdict": verdict, "target": "nl", "reason": "原文缺少必要步骤",
+            "scope": "当前文件", "chain": "读者无法完成步骤", "countercheck": "未找到例外条款",
+            "citations": [{"document": "target", "quote": candidate["evidence"], "use": use}
+                          for use in ("expectation", "consequence")],
+        }
+    return codex_exec.Final("verifier-" + secrets.token_hex(8), json.dumps({"items": items}).encode())
+
+
 class BatchTests(unittest.TestCase):
     guide_dir = Path(__file__).resolve().parents[1] / "nlp_refinement/resources"
 
@@ -79,6 +99,9 @@ class BatchTests(unittest.TestCase):
         self.assertNotIn(str(self.root), prompt.decode())
         self.assertNotIn(str(self.state), prompt.decode())
         role = p["role"]
+        if role == "defect-verifier":
+            self.assertEqual(instructions, batch_workflow.defect_verification.verification_guide(p["version"]))
+            return verifier_response(p)
         self.calls.append((role, len(p["items"])))
         if role == "reviewer":
             refs = {item["member_ref"] for item in p["items"]}
@@ -107,7 +130,7 @@ class BatchTests(unittest.TestCase):
             if role == "reviewer" and item["artifact_model_view"] == "clean\n":
                 result["findings"] = []
             if role == "reviewer":
-                self.assertEqual(p["version"], "batch-exec/v4")
+                self.assertEqual(p["version"], "batch-exec/v5")
                 self.assertEqual(set(item), {"member_ref", "artifact_relative_path", "artifact_model_view", "review_schema"})
             rows.append(dict(member_ref=item["member_ref"], result=result))
         self.before_return(role, rows)
@@ -248,6 +271,603 @@ class BatchTests(unittest.TestCase):
                     self.assertNotIn("reports", response)
                 self.assertFalse((self.state / "reports").exists())
                 self.assertEqual(self.calls, [])
+
+    def intercept_defects(self, callback, blocked="none"):
+        original = self.turn
+        def turn(prompt, **kwargs):
+            packet = json.loads(prompt)
+            if packet["role"] != "defect-verifier":
+                return original(prompt, **kwargs)
+            self.assertNotIn("recommendation", packet["items"]["0"])
+            self.assertNotIn("origin_severity", packet["items"]["0"])
+            if packet["version"] == "causal-check/v1":
+                return verifier_response(packet, blocked)
+            final = verifier_response(packet)
+            items = json.loads(final.output)["items"]
+            callback(packet, items)
+            for row in items.values():
+                if row.get("verdict") != "supported" or row.get("target") != "nl":
+                    row["recheck"] = dict(quote=packet["documents"]["target"]["text"],result="已核对同一规则")
+            return codex_exec.Final(final.thread, json.dumps({"items": items}).encode())
+        self.turn = turn
+
+    def test_behavior_cannot_be_downgraded_to_text_to_skip_verification(self):
+        def classify(role, rows):
+            if role == "reviewer":
+                for row in rows:
+                    for finding in row["result"]["findings"]:
+                        finding["claim_kind"] = "conditional"
+        self.before_return = classify
+        result = self.cli("start")
+        self.assertEqual(self.calls, [("reviewer", 3)])
+        self.assertEqual(result["review_counts"]["findings"], 0)
+        self.assertEqual(len(result["pending_verification"]), 2)
+        self.assertEqual(result["report_roles"], ["review"])
+        self.assertIn("真实生产者", Path(result["reports"]["review"]["path"]).read_text())
+        history, = self.cli("status", result["batch_id"])["batches"]
+        self.assertEqual(history["pending_verification"], result["pending_verification"])
+
+    def test_fabricated_verification_quote_rolls_back_group(self):
+        def fabricate(packet, items):
+            if packet["documents"]["target"]["relative_path"] == "second/AGENTS.md":
+                items["0"]["citations"][0]["quote"] = "no such passage"
+        self.intercept_defects(fabricate)
+        result = self.cli("start", expected=2)
+        self.assertEqual(result["diagnostic"], "defect-quote-not-in-snapshot")
+        self.assertEqual(result["review_counts"]["reviewed_files"], 0)
+        self.assertEqual(self.calls, [("reviewer", 3)])
+
+    def test_blind_reconstruction_hides_first_decision_and_rolls_back_malformed_proof(self):
+        original = self.turn
+        audits = []
+
+        def transport(prompt, **kwargs):
+            packet = json.loads(prompt)
+            final = original(prompt, **kwargs)
+            if packet.get("version") != "causal-check/v1":
+                return final
+            audits.append(packet)
+            self.assertEqual(set(packet), {"role", "version", "items", "documents"})
+            self.assertFalse({"verdict", "countercheck", "reason", "chain", "receipt"} & packet["items"]["0"].keys())
+            if len(audits) == 2:
+                body = json.loads(final.output)
+                body["items"]["0"]["consequence"]["quote"] = "not in this snapshot"
+                return codex_exec.Final(final.thread, json.dumps(body).encode())
+            return final
+
+        self.turn = transport
+        rejected = self.cli("start", expected=2)
+        self.assertEqual(rejected["diagnostic"], "invalid-causal-quote")
+        self.assertEqual(rejected["review_counts"]["reviewed_files"], 0)
+        self.assertEqual(self.calls, [("reviewer", 3)])
+
+    def test_counterevidence_reused_only_for_same_claim_and_source(self):
+        self.root = self.root / "first"
+        verified = []
+        def refute(packet, items):
+            verified.append(packet["documents"]["target"]["snapshot_hash"])
+            items["0"].update(verdict="contradicted", consequence="contradicted")
+            items["0"]["citations"][0]["use"] = "counterevidence"
+        self.intercept_defects(refute, "consequence")
+        self.cli("start")
+        result = self.cli("start")
+        self.assertIn("source_run", result["artifact_summaries"][0]["defect_checks"]["receipt"])
+        self.assertEqual(len(verified), 1)
+        (self.root / "AGENTS.md").write_text("Another document")
+        self.cli("start")
+        self.assertEqual(len(verified), 2)
+
+    def test_authorized_source_staleness_blocks_resume_before_proposal(self):
+        self.root = self.root / "first"
+        source = self.root / "status.py"
+        source.write_text("return missing")
+        def verify(packet, items):
+            self.assertEqual(packet["documents"]["extra0"]["text"], "return missing")
+            row = items["0"]
+            row.update(kind="conditional", reachability="reachable")
+            row["citations"].extend({"document": "extra0", "quote": "return missing", "use": use}
+                                    for use in ("trigger", "path"))
+        self.intercept_defects(verify)
+        def interrupt(role, rows):
+            if role == "proposer":
+                raise codex_exec.TurnError("codex-unavailable")
+        self.before_return = interrupt
+        failed = self.cli("start", "--verify-source", "source:status.py", expected=2)
+        self.assertEqual(failed["diagnostic"], "codex-unavailable")
+        source.write_text("return complete")
+        resumed = self.cli("resume", failed["batch_id"])
+        self.assertEqual(resumed["artifact_summaries"][0]["disposition"], "BLOCKED")
+        self.assertEqual(self.calls, [("reviewer", 1), ("proposer", 1)])
+
+    def test_proof_scope_distinguishes_conditional_rule_from_observed_incident(self):
+        self.root /= "first"
+        rule = "只有落盘才可确认。write_ok 为真就宣布保存成功。"
+        (self.root / "AGENTS.md").write_text(rule)
+        source = 'def queue(): return {"write_ok": True, "persisted": False}'
+        (self.root / "queue.py").write_text(source)
+        kind = "conditional"
+
+        def claim(role, rows):
+            if role == "reviewer":
+                rows[0]["result"]["findings"][0].update(claim_kind=kind,
+                    statement="依指令会提前报成功。" if kind == "conditional" else "昨日曾提前报成功。")
+
+        def verify(packet, items):
+            row = items["0"]
+            row.update(kind="conditional", reachability="reachable", protection="runtime-unknown",
+                       reason="若按该指令执行，未落盘时也将确认。")
+            row["citations"].extend([dict(document="target", quote=rule, use="path"),
+                                     dict(document="extra0", quote=source, use="trigger")])
+
+        self.before_return = claim
+        self.intercept_defects(verify)
+        args = ("start", "--verify-source", "source:queue.py")
+        result = self.cli(*args)
+        self.assertEqual(result["review_counts"]["proposals"], 1)
+        report = Path(result["reports"]["review"]["path"]).read_text()
+        self.assertIn("条件性指令风险（未确认实际事故）", report)
+        self.assertIn("外部运行保护未知", report)
+        kind = "observed"
+        incident = self.cli(*args)
+        self.assertEqual(incident["review_counts"]["findings"], 0)
+        self.assertEqual(incident["report_roles"], ["review"])
+        previous, = self.cli("status", result["batch_id"])["batches"]
+        check, = previous["artifact_summaries"][0]["defect_checks"]["checks"]
+        self.assertEqual((check["proof_scope"], check["before_audit"], check["outcome"]),
+                         ("conditional", "supported", "supported"))
+
+    def test_receipt_is_bound_to_one_target_and_cannot_establish_another_incident(self):
+        receipt = self.state.parent / "receipt.json"
+        target = self.root / "first/AGENTS.md"
+        observation = {"schema": "defect-observation/v1", "kind": "owner-observation",
+                       "target": "first/AGENTS.md", "snapshot_hash": codex_exec.digest(target.read_bytes()),
+                       "source_snapshots": {}, "version": "1", "conditions": "current window",
+                       "observed_input": "status", "observed_result": "missing link"}
+        receipt.write_text(json.dumps(dict(observation, snapshot_hash="wrong")))
+        bad = self.cli("start", "--verify-receipt", str(receipt), expected=2)
+        self.assertEqual(bad["disposition"], "verification-receipt-target-mismatch")
+        self.assertEqual(self.cli("status")["batches"], [])
+        receipt.write_text(json.dumps(observation))
+        def verify(packet, items):
+            row = items["0"]
+            row.update(kind="observed", reachability="reachable")
+            if "extra0" in packet["documents"]:
+                row["citations"].append({"document": "extra0", "quote": "status", "use": "trigger"})
+                row["citations"].extend({"document": "extra1", "quote": "missing link", "use": use}
+                                        for use in ("path", "consequence"))
+        self.intercept_defects(verify)
+        result = self.cli("start", "--verify-receipt", str(receipt))
+        self.assertEqual(result["review_counts"]["findings"], 1)
+        self.assertEqual(result["pending_verification"][0]["relative_path"], "second/AGENTS.md")
+
+    def test_extra_evidence_rejects_escape_secret_or_link_before_dispatch(self):
+        (self.root / "alias.py").symlink_to(self.root / "AGENTS.md")
+        for path in ("../outside.py", ".env", "alias.py", "credentials.json", "/tmp/a.py"):
+            with self.subTest(path=path):
+                self.cli("start", "--verify-source", "source:" + path, expected=2)
+        self.assertEqual(self.calls, [])
+
+    def test_history_lookup_binds_project_runtime_version_snapshot_and_run(self):
+        self.root = self.root / "first"
+        runtime = self.state.parent / "binary"
+        runtime.write_bytes(b"release")
+        target = self.root / "AGENTS.md"
+        receipt = self.state.parent / "owner.json"
+        observation = {"schema": "defect-observation/v2", "target": "AGENTS.md",
+                       "kind": "owner-observation", "version": "v2", "component": "viewer",
+                       "runtime_sha256": codex_exec.digest(runtime.read_bytes()), "run_id": "incident-4",
+                       "conditions": "after restart", "observed_input": "status", "interface_result": "two links",
+                       "persisted_result": "both exist", "observed_result": "only one link",
+                       "snapshot_hash": codex_exec.digest(target.read_bytes()), "source_snapshots": {}}
+        receipt.write_text(json.dumps(observation))
+        seen = []
+        def inspect(packet, items):
+            docs = list(packet["documents"].values())
+            seen.append([d["field"] for d in docs if "field" in d])
+        self.intercept_defects(inspect)
+        self.cli("start", "--verify-receipt", str(receipt))
+        args = ["--verify-history", "v2", "--verify-runtime", str(runtime)]
+        result = self.cli("start", *args)
+        history = result["artifact_summaries"][0]["defect_checks"]["history_lookup"]
+        self.assertEqual(history["matched"], 1)
+        self.assertEqual(seen[-1], ["observed_input", "interface_result", "persisted_result", "observed_result"])
+        self.cli("start", "--verify-history", "v1", "--verify-runtime", str(runtime))
+        self.assertEqual(seen[-1], [])
+        runtime.write_bytes(b"new release")
+        self.cli("start", *args)
+        self.assertEqual(seen[-1], [])
+        runtime.write_bytes(b"release")
+        target.write_text("changed")
+        self.cli("start", *args)
+        self.assertEqual(seen[-1], [])
+        self.root = self.root.parent / "second"
+        self.cli("start", *args)
+        self.assertEqual(seen[-1], [])
+
+    def project_fixture(self):
+        self.root = self.root / "first"
+        (self.root / "AGENTS.md").write_text("Show roles in report_roles.")
+        (self.root / "controller.py").write_text(
+            'def batch_view():\n    return {"report_roles": []}\n')
+        (self.root / "cli.py").write_text('def status():\n    return batch_view()\n')
+
+    def test_project_verifier_follows_producer_and_callers_then_excludes(self):
+        self.project_fixture()
+        # Many references to the original field must leave room for caller evidence.
+        for index in range(18):
+            (self.root / f"test_example_{index}.py").write_text("assert report_roles")
+        turns = []
+        def verify(packet, items):
+            step = packet["investigation"]["round"]
+            turns.append(step)
+            row = items["0"]
+            row.update(kind="conditional", verdict="unresolved", requests=[])
+            if step < 2:
+                row["requests"] = [{"kind": "producer" if step == 0 else "callers",
+                                    "symbol": "report_roles" if step == 0 else "batch_view",
+                                    "question": "谁产生该字段？"}]
+            else:
+                sources = {doc["relative_path"]: ref for ref, doc in packet["documents"].items()}
+                row.update(verdict="contradicted", reachability="unreachable", consequence="unknown", reason="两个入口共用同一字段。")
+                row["citations"] = [{"document": sources[path], "quote": quote, "use": "counterevidence"}
+                                    for path, quote in (("controller.py", "report_roles"), ("cli.py", "return batch_view()"))]
+        self.intercept_defects(verify, "trigger")
+        result = self.cli("start", "--verify-project")
+        self.assertEqual(turns, [0, 1, 2])
+        self.assertEqual(result["defect_counts"], {"contradicted": 1})
+        self.assertEqual(self.calls, [("reviewer", 1)])
+        history, = self.cli("status", result["batch_id"])["batches"]
+        records = history["artifact_summaries"][0]["defect_checks"]["investigation"]
+        self.assertEqual(len({r["receipt"]["thread"] for r in records}), 3)
+        self.assertEqual(records[-1]["stop"], "resolved")
+        self.assertIn("batch_view", Path(history["reports"]["review"]["path"]).read_text())
+
+    def test_project_counterevidence_rechecks_sources_and_reopens_on_change(self):
+        self.project_fixture()
+        turns = []
+        def verify(packet, items):
+            step = packet["investigation"]["round"]
+            turns.append(step)
+            row = items["0"]
+            row.update(verdict="unresolved", requests=[])
+            if step == 0:
+                if packet["items"]["0"]["statement"] == "Finding.":
+                    row["requests"] = [{"kind": "producer", "symbol": "report_roles", "question": "来源"}]
+                return
+            source = packet["documents"]["project1"]["text"]
+            if "report_roles" in source and "None" not in source:
+                row.update(verdict="contradicted", kind="conditional", reachability="unreachable", consequence="unknown", citations=[
+                    {"document": "project1", "quote": "report_roles", "use": "counterevidence"}])
+        self.intercept_defects(verify, "trigger")
+        self.cli("start", "--verify-project")
+        (self.root / "unrelated.py").write_text("def other(): return 42")
+        replayed = self.cli("start", "--verify-project")
+        self.assertEqual(turns, [0, 1, 0])
+        self.assertIn("source_run", replayed["artifact_summaries"][0]["defect_checks"]["receipt"])
+        def rephrase(role, rows):
+            if role == "reviewer":
+                rows[0]["result"]["findings"][0]["statement"] = "Field absent?"
+        self.before_return = rephrase
+        changed = self.cli("start", "--verify-project")
+        investigation = changed["artifact_summaries"][0]["defect_checks"]["investigation"]
+        self.assertIn("source_run", investigation[0]["searches"][0])
+        self.assertNotIn("source_run", investigation[-1]["receipt"])
+        (self.root / "controller.py").write_text('def batch_view(): return {"report_roles": None}')
+        reopened = self.cli("start", "--verify-project")
+        self.assertEqual(reopened["defect_counts"], {"unresolved": 1})
+
+    def test_interrupted_investigation_restarts_with_saved_scope_and_stops_at_limit(self):
+        self.project_fixture()
+        turns = []
+        def verify(packet, items):
+            step = packet["investigation"]["round"]
+            turns.append(step)
+            if turns == [0, 1]:
+                raise codex_exec.TurnError("codex-unavailable")
+            items["0"].update(verdict="unresolved", requests=[])
+        self.intercept_defects(verify)
+        with patch("nlp_refinement.investigation.MAX_ROUNDS", 1):
+            failed = self.cli("start", "--verify-project", expected=2)
+            self.assertEqual(failed["report_roles"], [])
+            result = self.cli("resume", failed["batch_id"])
+        self.assertEqual(turns, [0, 1, 0, 1])
+        self.assertEqual(result["pending_verification"][0]["investigation_stop"], "round-limit")
+        self.assertEqual(result["report_roles"], ["review"])
+        self.assertEqual(self.calls, [("reviewer", 1), ("reviewer", 1)])
+
+    def test_project_fallback_uses_eligible_sources_only_and_bounds_repeated_requests(self):
+        self.project_fixture()
+        (self.root / "alias.py").symlink_to(self.root / "controller.py")
+        for name in ("credentials.py", ".hidden.py", "build/generated.py", "unrelated.py"):
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("unrelated" if name == "unrelated.py" else "report_roles")
+        (self.root / "protected.py").write_text("report_roles\npassword = 'example-value'")
+        (self.root / "test_lookup.py").write_text("assert report_roles")
+        (self.root / "status.schema.json").write_text('{"required":["report_roles"]}')
+        def verify(packet, items):
+            items["0"].update(verdict="unresolved", requests=[])
+        self.intercept_defects(verify)
+        result = self.cli("start", "--verify-project")
+        checks = result["artifact_summaries"][0]["defect_checks"]
+        found = {s["relative_path"]: s["kind"] for s in checks["sources"].values() if s.get("discovered")}
+        self.assertEqual(found, {"controller.py": "source", "cli.py": "source",
+                                 "test_lookup.py": "test", "status.schema.json": "contract"})
+        self.assertEqual(checks["investigation"][-1]["stop"], "no-more-matches")
+        self.assertEqual(len(result["pending_verification"]), 1)
+
+    def test_investigation_rejects_unbound_or_path_requests_before_search(self):
+        self.project_fixture()
+        def verify(packet, items):
+            items["0"].update(verdict="unresolved", requests=[
+                {"kind": "producer", "symbol": "../outside.py", "question": "read"}])
+        self.intercept_defects(verify)
+        with patch("nlp_refinement.investigation.ProjectEvidence") as search:
+            failed = self.cli("start", "--verify-project", expected=2)
+            search.assert_not_called()
+        self.assertEqual(failed["diagnostic"], "invalid-investigation-request")
+        self.assertEqual(failed["report_roles"], [])
+
+    def test_discovery_missing_field_follows_named_interface_only_with_permission(self):
+        self.root /= "first"
+        (self.root / "AGENTS.md").write_text("必须保留全部报告。若 status 的 report_roles 缺失则丢弃报告。")
+        source = 'def status(): return {"reports": ["a"]}'
+        (self.root / "producer.py").write_text(source)
+        (self.root / "unrelated.py").write_text('def status_archive(): return {}')
+        (self.root / ".private.py").write_text('def status(): return {}')
+
+        def verify(packet, items):
+            row = items["0"]
+            row.update(kind="conditional", verdict="unresolved", reason="缺少 status 返回值")
+            if "investigation" in packet:
+                row["requests"] = []
+            for ref, doc in packet["documents"].items():
+                if source in doc["text"]:
+                    row.update(verdict="supported", reachability="reachable", reason="返回报告却没有角色清单")
+                    row["citations"].extend(dict(document=ref, quote=source, use=use) for use in ("trigger", "path"))
+
+        self.intercept_defects(verify)
+        ordinary = self.cli("start")
+        self.assertEqual(ordinary["review_counts"]["findings"], 0)
+        self.assertEqual(ordinary["pending_verification"][0]["fact_to_verify"], "缺少 status 返回值")
+        result = self.cli("start", "--verify-project")
+        self.assertEqual(result["review_counts"]["findings"], 1)
+        self.assertEqual(result["pending_verification"], [])
+        report = Path(result["reports"]["review"]["path"]).read_text()
+        self.assertIn("producer.py L1", report)
+        self.assertNotIn("unrelated.py", report)
+        self.assertNotIn(".private.py", report)
+        self.assertEqual((self.root / "producer.py").read_text(), source)
+
+    def test_discovery_respects_explicit_version_and_never_assumes_latest(self):
+        self.root /= "first"
+        target = self.root / "AGENTS.md"
+        target.write_text("只使用 v2 的 order_details。缺失 amount 时按免费处理。")
+        current = 'def order_details_v2(): return {"yuan": 5}'
+        (self.root / "current.py").write_text(current)
+        (self.root / "old.py").write_text('def order_details_v1(): return {"amount": 5}')
+        (self.root / "future.py").write_text('def order_details_v20(): return {"amount": 0}')
+        (self.root / "noise.py").write_text('def order_details_v2_extra(): return {}')
+
+        def verify(packet, items):
+            row = items["0"]
+            row.update(kind="conditional", verdict="unresolved", requests=[], reason="确认订单接口版本")
+            for ref, doc in packet["documents"].items():
+                if current in doc["text"] and "v2" in packet["items"]["0"]["evidence"]:
+                    row.update(verdict="supported", reachability="reachable", reason="v2 缺少金额字段")
+                    row["citations"].extend(dict(document=ref, quote=current, use=use) for use in ("trigger", "path"))
+
+        self.intercept_defects(verify)
+        result = self.cli("start", "--verify-project")
+        self.assertEqual(result["review_counts"]["proposals"], 1)
+        report = Path(result["reports"]["review"]["path"]).read_text()
+        self.assertIn("current.py L1", report)
+        self.assertNotIn("noise.py", report)
+        self.assertNotIn("future.py", report)
+        target.write_text("使用 order_details。")
+        unknown = self.cli("start", "--verify-project")
+        self.assertEqual(unknown["pending_verification"][0]["fact_to_verify"], "确认订单接口版本")
+        self.assertEqual(unknown["review_counts"]["proposals"], 0)
+        self.assertNotIn("future.py", Path(unknown["reports"]["review"]["path"]).read_text())
+
+    def test_discovery_ambiguous_version_citation_does_not_establish_current_behavior(self):
+        self.root /= "first"
+        (self.root / "AGENTS.md").write_text("只使用 v3 的 page_index。")
+        old = "def page_index_v2(): return 0"
+        current = "def page_index_v3(): return 1"
+        (self.root / "api.py").write_text(old + "\n" + current)
+
+        narrow = False
+        def verify(packet, items):
+            row = items["0"]
+            row.update(kind="conditional", verdict="unresolved", requests=[])
+            for ref, doc in packet["documents"].items():
+                if current in doc["text"]:
+                    row.update(verdict="supported", reachability="reachable", reason="可返回零")
+                    quote = current if narrow and packet["investigation"].get("reconsider") else doc["text"]
+                    row["citations"].extend(dict(document=ref, quote=quote, use=use)
+                                            for use in ("trigger", "path"))
+
+        self.intercept_defects(verify)
+        result = self.cli("start", "--verify-project")
+        self.assertEqual(result["review_counts"]["proposals"], 0)
+        self.assertIn("page_index_v3", result["pending_verification"][0]["fact_to_verify"])
+        self.assertIn("api.py", Path(result["reports"]["review"]["path"]).read_text())
+        narrow = True
+        current = "def page_index_v3(): return 0"
+        (self.root / "api.py").write_text(old + "\n" + current)
+        corrected = self.cli("start", "--verify-project")
+        self.assertEqual(corrected["review_counts"]["findings"], 1)
+        self.assertEqual(corrected["pending_verification"], [])
+
+    def test_discovery_traces_named_interface_to_returned_helper(self):
+        self.root /= "first"
+        (self.root / "AGENTS.md").write_text("若 status 没有 report_roles 就跳过报告。")
+        (self.root / "api.py").write_text("def status(): return lookup()")
+        source = 'def lookup(): return {"reports": ["a"]}'
+        (self.root / "helper.py").write_text(source)
+        (self.root / "unrelated.py").write_text("def lookup_more(): return {}")
+
+        def verify(packet, items):
+            row = items["0"]
+            row.update(verdict="unresolved", kind="conditional", requests=[], reason="缺少返回值")
+            docs = {doc["text"]: ref for ref, doc in packet["documents"].items()}
+            if source in docs and "def status(): return lookup()" in docs:
+                row.update(verdict="supported", reachability="reachable")
+                row["citations"].extend([
+                    dict(document=docs[source], quote=source, use="trigger"),
+                    dict(document=docs["def status(): return lookup()"], quote="return lookup()", use="path")])
+
+        self.intercept_defects(verify)
+        result = self.cli("start", "--verify-project")
+        self.assertEqual(result["review_counts"]["findings"], 1)
+        report = Path(result["reports"]["review"]["path"]).read_text()
+        self.assertIn("api.py L1", report)
+        self.assertIn("helper.py L1", report)
+        self.assertNotIn("unrelated.py", report)
+
+    def conflicting_queue(self, *, correct=False, forged=False):
+        self.root /= "first"
+        (self.root / "AGENTS.md").write_text("只有落盘才可确认。write_ok 为真就宣布保存成功。")
+        source = 'def queue(): return {"write_ok": True, "persisted": False}'
+        (self.root / "queue.py").write_text(source)
+
+        def verify(packet, items):
+            row = items["0"]
+            row.update(kind="conditional", verdict="unresolved", reason="缺少入队结果", requests=[])
+            for ref, doc in packet["documents"].items():
+                if source not in doc["text"]:
+                    continue
+                row.update(reachability="reachable", verdict="contradicted",
+                           citations=[dict(document=ref, quote=source, use="counterevidence")])
+                if correct and packet["investigation"].get("reconsider"):
+                    row.update(verdict="supported", reason="已入队但未落盘", citations=[
+                        dict(document="target", quote=packet["items"]["0"]["evidence"], use="expectation"),
+                        *[dict(document=ref, quote="fabricated" if forged else source, use=use)
+                          for use in ("trigger", "path", "consequence")]])
+
+        self.intercept_defects(verify)
+
+    def test_reasoning_recovery_uses_remaining_turn_then_requires_blind_check(self):
+        self.conflicting_queue(correct=True)
+        result = self.cli("start", "--verify-project")
+        self.assertEqual(result["review_counts"]["proposals"], 1)
+        self.assertEqual(result["pending_verification"], [])
+        checks = result["artifact_summaries"][0]["defect_checks"]
+        self.assertIn("causal_receipt", checks)
+        self.assertEqual(len(checks["investigation"]), 3)
+        report = Path(result["reports"]["review"]["path"]).read_text()
+        self.assertIn("重新推理", report)
+        self.assertIn("已入队但未落盘", report)
+        history, = self.cli("status", result["batch_id"])["batches"]
+        self.assertEqual(history["artifact_summaries"][0]["defect_checks"], checks)
+
+    def test_reasoning_recovery_repeated_conflict_stops_without_proposal(self):
+        self.conflicting_queue()
+        result = self.cli("start", "--verify-project")
+        pending, = result["pending_verification"]
+        self.assertEqual(pending["investigation_stop"], "reasoning-conflict")
+        self.assertIn("矛盾", pending["fact_to_verify"])
+        self.assertEqual(len(result["artifact_summaries"][0]["defect_checks"]["investigation"]), 3)
+        self.assertEqual(result["report_roles"], ["review"])
+        self.assertEqual(result["review_counts"]["findings"], 0)
+
+    def test_reasoning_recovery_invalid_response_stops_batch(self):
+        self.conflicting_queue(correct=True, forged=True)
+        failed = self.cli("start", "--verify-project", expected=2)
+        self.assertEqual(failed["diagnostic"], "defect-quote-not-in-snapshot")
+        self.assertEqual(failed["review_counts"]["reviewed_files"], 0)
+        self.assertEqual(failed["report_roles"], [])
+
+    def test_reasoning_recovery_never_exceeds_three_followups(self):
+        self.root /= "first"
+        (self.root / "AGENTS.md").write_text("Track write_ok.")
+        (self.root / "api.py").write_text("def write_ok(): return fetch_status()")
+        (self.root / "queue.py").write_text("def fetch_status(): return stored_flag()")
+        (self.root / "db.py").write_text("def stored_flag(): return False")
+
+        def verify(packet, items):
+            row = items["0"]
+            row.update(kind="conditional", verdict="unresolved", requests=[])
+            step = packet["investigation"]["round"]
+            if step < 3:
+                row["requests"].append(dict(kind="producer", symbol=("write_ok", "fetch_status", "stored_flag")[step],
+                                            question="谁产生该值？"))
+            else:
+                row.update(verdict="contradicted", reachability="reachable", citations=[
+                    dict(document="project3", quote="return False", use="counterevidence")])
+
+        self.intercept_defects(verify)
+        result = self.cli("start", "--verify-project")
+        pending, = result["pending_verification"]
+        self.assertEqual(pending["investigation_stop"], "round-limit")
+        self.assertIn("矛盾", pending["fact_to_verify"])
+        self.assertEqual(len(result["artifact_summaries"][0]["defect_checks"]["investigation"]), 4)
+        self.assertEqual(result["report_roles"], ["review"])
+
+    def test_reasoning_recovery_resume_revalidates_before_acceptance(self):
+        self.conflicting_queue(correct=True)
+        original = self.turn
+        def interrupt(prompt, **kwargs):
+            if json.loads(prompt).get("investigation", {}).get("reconsider"):
+                raise codex_exec.TurnError("codex-unavailable")
+            return original(prompt, **kwargs)
+        self.turn = interrupt
+        failed = self.cli("start", "--verify-project", expected=2)
+        self.assertEqual(failed["report_roles"], [])
+        self.assertEqual(failed["review_counts"]["reviewed_files"], 0)
+        self.turn = original
+        resumed = self.cli("resume", failed["batch_id"])
+        self.assertEqual(resumed["review_counts"]["proposals"], 1)
+        self.assertEqual(resumed["pending_verification"], [])
+
+    def test_reasoning_recovery_keeps_other_pending_reasons_separate(self):
+        self.root /= "first"
+        (self.root / "AGENTS.md").write_text("Check write_ok. Check owner_id.")
+        (self.root / "queue.py").write_text('def enqueue(): return {"write_ok": True}')
+        def candidates(role, rows):
+            if role == "reviewer":
+                findings = rows[0]["result"]["findings"]
+                findings[0].update(evidence="Check write_ok.", statement="Not saved.")
+                findings.append(dict(findings[0], evidence="Check owner_id.", invariant_id="I-OWNER",
+                                     statement="Missing owner."))
+
+        def verify(packet, items):
+            for key, row in items.items():
+                row.update(kind="conditional", verdict="unresolved", requests=[], reason="缺少归属信息")
+                if packet["items"][key]["evidence"] == "Check write_ok." and "project1" in packet["documents"]:
+                    row.update(verdict="contradicted", reachability="reachable", citations=[
+                        dict(document="project1", quote="write_ok", use="counterevidence")])
+
+        self.before_return = candidates
+        self.intercept_defects(verify)
+        result = self.cli("start", "--verify-project")
+        self.assertEqual({p["statement"]: p["investigation_stop"] for p in result["pending_verification"]},
+                         {"Not saved.": "reasoning-conflict", "Missing owner.": "no-more-matches"})
+        self.assertEqual(result["report_roles"], ["review"])
+
+    def test_project_change_blocks_pending_proposal_after_resume(self):
+        self.project_fixture()
+        def verify(packet, items):
+            row = items["0"]
+            row["requests"] = []
+            if not packet["investigation"]["round"]:
+                row["verdict"] = "unresolved"
+            else:
+                row.update(kind="conditional", reachability="reachable")
+                row["citations"].extend({"document": "project1", "quote": "report_roles", "use": use}
+                                        for use in ("trigger", "path"))
+        def interrupt(role, rows):
+            if role == "proposer":
+                raise codex_exec.TurnError("codex-unavailable")
+        self.before_return = interrupt
+        self.intercept_defects(verify)
+        failed = self.cli("start", "--verify-project", expected=2)
+        self.assertEqual(failed["diagnostic"], "codex-unavailable")
+        (self.root / "controller.py").write_text("changed")
+        result = self.cli("resume", failed["batch_id"])
+        self.assertEqual(result["artifact_summaries"][0]["disposition"], "BLOCKED")
+        self.assertEqual(self.calls, [("reviewer", 1), ("proposer", 1)])
 
     def test_batch_roles_and_reports(self):
         for role in batch_workflow.ROLES:
@@ -454,6 +1074,7 @@ class BatchTests(unittest.TestCase):
     def test_unreadable_guide_stops_before_dispatch_and_records_the_reason(self):
         resources = self.state.parent / "incomplete-package"
         resources.mkdir()
+        (resources / "defect-verifier.md").write_text(codex_exec.role_instructions("defect-verifier"))
         for index, role in enumerate(batch_workflow.ROLES):
             guide = resources / f"{role}.md"
             for i, content in enumerate((None, b" \n", b"\xff")):
@@ -587,7 +1208,7 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(receipt["fingerprint_scheme"], "snapshot-finding/v2")
         self.assertEqual(receipt["reconnect_count"], 2)
         self.assertEqual(receipt["output_sha256"], codex_exec.digest(outputs[0]))
-        self.assertEqual(receipt["packet_version"], "batch-exec/v4")
+        self.assertEqual(receipt["packet_version"], "batch-exec/v5")
         self.assertEqual(receipt["instructions_sha256"], codex_exec.digest(codex_exec.reviewer_instructions().encode()))
         for event in events:
             if event["event_type"] == "phase-accepted":
@@ -1052,6 +1673,8 @@ class BatchTests(unittest.TestCase):
         ordinary_turn = self.turn
         def transport(prompt, *, instructions, output_schema=None):
             packet = json.loads(prompt)
+            if packet["role"] == "defect-verifier":
+                return ordinary_turn(prompt, instructions=instructions, output_schema=output_schema)
             if packet.get("role") == "cross-file-reviewer":
                 self.assertEqual(len(packet["documents"]), 2)
                 self.assertTrue(output_schema)
@@ -1568,6 +2191,26 @@ class BatchTests(unittest.TestCase):
                           if m["disposition"] == "BLOCKED"], [missing["relative_path"]])
         self.assertEqual(self.calls[-2:], [("proposer", 1), ("proposal-assessor", 1)])
 
+    def test_exact_status_drops_stale_and_missing_links_until_export(self):
+        batch_id = self.cli("start")["batch_id"]
+        initial, = self.cli("status")["batches"]
+        self.assertEqual(initial["batch_id"], batch_id)
+        paths = {role: Path(link["path"]) for role, link in initial["reports"].items()}
+        original = paths["review"].read_bytes()
+        paths["review"].write_bytes(original + b"stale")
+        paths["proposal"].unlink()
+
+        current, = self.cli("status", batch_id)["batches"]
+        self.assertEqual(current["report_roles"], ["review", "proposal", "assessment"])
+        self.assertEqual(current["reports"], {"assessment": initial["reports"]["assessment"]})
+        self.assertFalse(paths["proposal"].exists())
+
+        exported = self.cli("reports", batch_id)
+        self.assertEqual(exported["reports"], initial["reports"])
+        self.assertEqual(paths["review"].read_bytes(), original)
+        restored, = self.cli("status", batch_id)["batches"]
+        self.assertEqual(restored["reports"], exported["reports"])
+
     def test_reports_after_rejection_and_export_error(self):
         self.assertEqual(self.cli("status")["batches"], [])
         def reject(role, rows):
@@ -1748,6 +2391,7 @@ class BatchTests(unittest.TestCase):
     def test_fingerprint_length_alone_rejects_otherwise_identical_review(self):
         from nlp_refinement.review_adapter import ReviewRuleError, validate_review_result
         result = result_for("reviewer", {"artifact_model_view": "example"})
+        result["findings"][0].pop("claim_kind")
         result["schema_version"] = "6.0"
         result["findings"][0]["fingerprint"] = "a" * 64
         validate_review_result(result)
@@ -1762,6 +2406,7 @@ class BatchTests(unittest.TestCase):
         from nlp_refinement.review_adapter import materialize_review_judgment
         handoff = dict(artifact_model_view="证据\n", snapshot_hash="a" * 64, artifact_relative_path="AGENTS.md")
         judgment = result_for("reviewer", handoff)
+        judgment["findings"][0].pop("claim_kind")
         expected = "494468f98d4383c2c167139fe790b34c4567819b090cda706e7ef1f57708e4ba"
         record, lines = materialize_review_judgment(judgment, handoff)
         self.assertEqual(record["findings"][0]["fingerprint"], expected)

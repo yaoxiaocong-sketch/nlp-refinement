@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+from . import diagnosis
 from .tui_workflow import is_no_draft
 
 TITLES = {"review": "完整审查发现", "proposal": "完整建议改动", "assessment": "完整独立评估"}
@@ -83,6 +84,80 @@ def render(batch, role, summaries):
                 label = source["relative_path"] + (f" 第 {source['line']} 行" if source["line"] else "")
                 sections.extend([block(label), "快照 " + source["snapshot_hash"], block(source["quote"])])
         if role == "review":
+            if item.get("defect_checks"):
+                verification = item["defect_checks"]
+                rounds = verification.get("investigation", [])
+                if rounds:
+                    stops = {"resolved": "本轮已得出结论", "no-more-matches": "授权范围内未找到更多匹配",
+                             "reasoning-conflict": "重新推理后裁决仍有矛盾",
+                             "no-identifier": "缺少可定位的标识符", "round-limit": "达到补证轮次上限",
+                             "input-limit": "达到模型输入上限", "search-limit": "达到检索上限"}
+                    sections.append("项目调查 · " + stops.get(rounds[-1]["stop"], rounds[-1]["stop"]))
+                    for turn in rounds:
+                        if turn.get("reconsider"):
+                            sections.append(f"调查第 {turn['round']} 轮 · 对矛盾裁决重新推理")
+                        for request in turn["searches"]:
+                            locations = []
+                            for ref in request["documents"]:
+                                doc = verification["sources"][ref]
+                                locations.append(f'{doc["relative_path"]} L{doc["first_line"]}–{doc["last_line"]}')
+                            sections.append(block(f'{request["symbol"]} · {request["question"]}\n' +
+                                                  ("\n".join(locations) or "无新增片段")))
+                if verification.get("cache_disputed"):
+                    sections.append("独立复核未确认历史反证。该缓存已停用，后续审查将重新判断。")
+                labels = {"supported": "通过前置核验", "unresolved": "待核实", "contradicted": "已排除",
+                          "improvement": "可选改进", "other-target": "其他模块负责"}
+                for candidate in verification["checks"]:
+                    recovered = "recovered_from" in candidate
+                    if candidate.get("recheck_status"):
+                        sections.extend([diagnosis.LABELS[candidate["recheck_status"]],
+                                         block(candidate["recheck"]["quote"]), block(candidate["recheck"]["result"])])
+                    if recovered:
+                        if candidate.get("relation"):
+                            sections.extend(["与原候选的关系", block(candidate["relation"])])
+                        sections.extend(["### 原文回查发现" if candidate["outcome"] == "supported" else
+                                         "### 原文回查候选（未通过复核）", block(candidate["judgment"]["chain"])])
+                        if candidate["outcome"] == "supported":
+                            sections.extend(["建议澄清", block(candidate["recommendation"])])
+                    if candidate.get("quality") not in (None, "accurate"):
+                        sections.extend(["候选表述核对（审查记录）", block(candidate["clarification"])])
+                    for gap in candidate.get("gaps", []):
+                        sections.extend(["需要补充证据", block(diagnosis.request_text(gap))])
+                    label = labels[candidate["outcome"]]
+                    if candidate["outcome"] == "unresolved":
+                        if candidate.get("gaps"):
+                            label = "原主张需要外部证据"
+                        elif candidate.get("quality") in ("ambiguous", "mixed", "incomplete", "inaccurate"):
+                            label = "原候选未确认（内部记录）"
+                    if candidate.get("history_only"):
+                        label = "原候选仅留档" if candidate["outcome"] == "supported" else "原候选仅留档 · " + label
+                    sections.extend([label, block(candidate["statement"])])
+                    if candidate["reason"] != candidate["statement"]:
+                        sections.append(block(candidate["reason"]))
+                    if candidate.get("proof_scope"):
+                        scope = "实际事故主张" if candidate["proof_scope"] == "observed" else "条件性指令风险（未确认实际事故）"
+                        protection = {"complete": "完全阻断", "partial": "部分阻断", "absent": "范围内无保护",
+                                      "runtime-unknown": "指令内未阻断，外部运行保护未知", "unknown": "保护效果待核实"}
+                        sections.append(scope + " · " + protection[candidate["judgment"]["protection"]])
+                    if "causal_proof" in candidate:
+                        sections.append("独立复核的必要条件")
+                        for stage, title in (("expectation", "预期"), ("trigger", "触发"), ("path", "路径"),
+                                             ("protection", "保护后仍可触发"), ("consequence", "后果")):
+                            link = candidate["causal_proof"][stage]
+                            state = {"holds": "成立", "blocked": "被排除", "unknown": "未知",
+                                     "not-applicable": "不适用"}[link["state"]]
+                            sections.append(block(f'{title} · {state} · {link["condition"]}\n{link["reason"]}'))
+                    if (candidate["outcome"] == "unresolved" and not recovered and not candidate.get("gaps")
+                            and not candidate.get("clarification")):
+                        judgment = candidate["judgment"]
+                        sections.extend(["隔离验证建议（由维护者决定是否执行）",
+                                         block("在一次性副本中固定版本和输入条件，记录一次正常对照和一次触发条件。\n"
+                                               + "条件范围 " + judgment["scope"] + "\n"
+                                               + "待验证路径 " + judgment["chain"] + "\n"
+                                               + "反证检查 " + judgment["countercheck"] + "\n"
+                                               + "分别记录接口输出、持久化结果和用户最终所见。回执绑定快照 "
+                                               + item["snapshot_hash"])])
+                sections.extend(["独立核验与证据来源", block(json.dumps(verification, ensure_ascii=False, indent=2), "json")])
             for check in item.get("cross_file_checks", []):
                 if check.get("original_batch"):
                     sections.append("原批次 " + check["original_batch"])
@@ -104,6 +179,7 @@ def render(batch, role, summaries):
                 label = f"原文证据（第 {line} 行）" if line else "原文证据"
                 sections.extend([label, block(finding["evidence"]), "问题与影响", block(finding["statement"])])
         elif role == "proposal":
+            impact = {f["finding_id"]: f["rule_impact"] for f in item["findings"] if "rule_impact" in f}
             for edit in (record or {}).get("proposals", []):
                 if is_no_draft(edit):
                     sections.extend([edit["finding_id"] + " · 现有证据不足以起草", "所缺证据", block(edit["missing_evidence"]),
@@ -111,6 +187,15 @@ def render(batch, role, summaries):
                     continue
                 if withheld and edit["finding_id"] not in visible:
                     continue
+                delta = impact.get(edit["finding_id"])
+                if delta:
+                    before, after = delta["before"], delta["after"]
+                    sections.extend([edit["finding_id"] + " · 措辞复杂度（按标记统计）",
+                                     f"语句增加 {delta['added_clauses']}，删除 {delta['removed_clauses']}。"
+                                     f"条件标记 {before['conditions']} → {after['conditions']}，"
+                                     f"例外标记 {before['exceptions']} → {after['exceptions']}。",
+                                     "新增外部引用线索", block("、".join(delta["added_references"]) or "无"),
+                                     "备选方案", block(edit["alternatives_considered"])])
                 sections.extend(["修改前", block(edit["exact_old_text"]), "修改后",
                                  block(edit["replacement_text"] or "（删除）"), "建议理由", block(edit["rationale"]),
                                  "供人工查看的差异", block(edit["unified_diff"], "diff")])

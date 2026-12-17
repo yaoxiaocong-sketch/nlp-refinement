@@ -1350,6 +1350,17 @@ class StateStore:
         with self._transaction() as connection:
             connection.execute("INSERT INTO phase_records VALUES(?,?,?)", (run_id, role, self._dump(record)))
 
+    def retained_observations(self, run_id):
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT p.run_id,p.body FROM phase_records p JOIN runs r ON r.run_id=p.run_id "
+                "WHERE r.project_key=(SELECT project_key FROM runs WHERE run_id=?) "
+                "AND r.target_snapshot_hash=(SELECT target_snapshot_hash FROM runs WHERE run_id=?) "
+                "AND p.role='verification-scope' AND p.run_id<>? ORDER BY p.rowid DESC",
+                (run_id, run_id, run_id))
+            for prior_id, body in rows:
+                yield prior_id, json.loads(body)
+
     def retained_premise_result(self, run_id, identity):
         """Only another retained run in this project can supply a cached decision."""
         with self._connection() as connection:

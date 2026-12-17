@@ -60,7 +60,9 @@ class PluginPackagingTests(unittest.TestCase):
         self.assertIn("`path_controller`", skill)
         self.assertIn("different file, say its compatibility is unknown", skill)
         self.assertIn("`report_roles` and `reports` together", skill)
-        self.assertIn("matching entry returned by `status BATCH_ID` for both fields", skill)
+        self.assertIn("latest successful controller record for this batch", skill)
+        self.assertIn("After any `status BATCH_ID` lookup, use its matching entry for both fields", skill)
+        self.assertIn("Replace the earlier report data entirely", skill)
         self.assertIn("When all listed paths are present, skip export", skill)
 
     def test_authoritative_documents_describe_the_foreground_controller_boundary(self) -> None:

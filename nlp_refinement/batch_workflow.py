@@ -8,7 +8,7 @@ import sqlite3
 import tempfile
 import time
 
-from . import codex_exec, cross_review, premise_verification
+from . import codex_exec, cross_review, defect_verification, premise_verification, rule_impact
 from .codex_exec import TurnError, canonical, decode, digest, safe_strings
 from .patch_proposal_adapter import ingest_patch_proposal, validate_assessment, validate_patch_proposal
 from .review_adapter import (
@@ -74,6 +74,14 @@ def handoff(store, root, item, role):
         data = build_proposal_handoff(store, root, run_id)
         if role == "proposal-assessor":
             data = build_proposal_assessment_handoff(store.phase_record(run_id, "proposer"), data)
+            data["rule_impact"] = store.phase_record(run_id, "rule-impact") or {}
+    scope = store.phase_record(run_id, "verification-scope")
+    if scope:
+        data["verification_scope"] = scope
+        if role != "reviewer" and scope.get("project"):
+            checks = store.phase_record(run_id, "defect-checks") or {}
+            data["investigation_sources"] = [doc for doc in checks.get("sources", {}).values()
+                                             if doc.get("discovered")]
     data["run_revision"] = revision
     safe_strings(data)
     return data
@@ -98,6 +106,8 @@ def dispatch_member(run_id, data, role, attempt):
         ]
     if role == "proposal-assessor":
         item["proposal_draft"] = data["proposal_draft"]
+        if data.get("rule_impact"):
+            item["rule_impact"] = rule_impact.deltas(data["rule_impact"])
     return ref, item, binding
 
 
@@ -199,6 +209,13 @@ def accept_member(store, role, data, result, thread, root):
     run_id = data["run_id"]
     if role == "reviewer":
         result, locations, origins = result
+        if data.get("defect_checks"):
+            store.save_phase(run_id, "defect-checks", data["defect_checks"])
+        if data.get("defect_cache"):
+            identity, record = data["defect_cache"]
+            store.save_phase(run_id, "premise-result:" + identity, record)
+        for identity, record in data.get("investigation_cache", {}).items():
+            store.save_phase(run_id, "premise-result:" + identity, record)
         if data.get("cross_checks"):
             store.save_phase(run_id, "cross-file-checks", data["cross_checks"])
         if origins:
@@ -208,7 +225,11 @@ def accept_member(store, role, data, result, thread, root):
         if not result["findings"]:
             complete_without_patch(store, run_id, data["snapshot_hash"])
     elif role == "proposer":
-        store.save_phase(run_id, role, bind_proposal_intent(result, data, thread))
+        draft = bind_proposal_intent(result, data, thread)
+        store.save_phase(run_id, role, draft)
+        impact = rule_impact.compare(draft)
+        if impact:
+            store.save_phase(run_id, "rule-impact", impact)
     else:
         proposal, result, reasons, final_items = assessed_proposal(data, result, thread, recheck_root=root)
         if proposal is not None:
@@ -310,6 +331,7 @@ def verify_relations(store, root, batch_id, attempt, prepared, inputs, members, 
 
             verdict, thread = dispatch(packet)
             check = {"candidate_fingerprint": fingerprint, "statement": finding["statement"], "sources": sources,
+                     "claim_kind": inputs[run_id]["claim_kinds"][fingerprint],
                      "thread": thread, **verdict}
             if verdict["verdict"] == "insufficient":
                 check.update(initial_verdict=verdict, candidate=dict(finding))
@@ -341,6 +363,7 @@ def apply_cross_check(data, prepared, finding, check):
         local = [s for s in sources if s["relative_path"] == target]
         new_key = finding_fingerprint(data, finding, local)
         finding["fingerprint"] = new_key
+        data["claim_kinds"][new_key] = data["claim_kinds"].pop(fingerprint)
         del origins[fingerprint]
         origins[new_key] = {"evidence_sources": local}
         if fingerprint in locations:
@@ -378,12 +401,14 @@ def review_followup(store, root, batch_id, member, seed, attempt, char_limit, pr
     fingerprint = finding["fingerprint"]
     if fingerprint != check["candidate_fingerprint"]:
         raise TurnError("cross-candidate-binding-mismatch")
+    data["claim_kinds"] = {fingerprint: check.get("claim_kind", "conditional")}
     packet = cross_review.verification_packet(finding, member["relative_path"], check["sources"], documents)
     packet.update(gap=check["gap"], observation=seed["observation"])
     verdict, thread = cross_verdict(store, batch_id, attempt, fingerprint, run_id, packet, char_limit, progress)
     check.update(**verdict, supplemental_thread=thread)
     prepared = (review, locations, {fingerprint: {"evidence_sources": check["sources"]}})
     apply_cross_check(data, prepared, finding, check)
+    defect_verification.screen(store, root, batch_id, attempt, data, prepared, documents, char_limit, progress)
     with store.phase_transaction():
         if not snapshot_current(store, root, member) or not dependencies_current(store, root, member, data):
             return
@@ -396,9 +421,13 @@ def review_followup(store, root, batch_id, member, seed, attempt, char_limit, pr
 
 def dependencies_current(store, root, member, data):
     """A changed peer invalidates the pending owner's handoff, even on resume."""
-    sources = []
+    sources = list(data.get("verification_scope", {}).get("sources", []))
+    sources.extend(data.get("investigation_sources", []))
     for entry in [*data.get("cross_checks", []), *data.get("validated_findings", [])]:
         sources.extend(entry.get("sources", entry.get("evidence_sources", [])))
+        for source in entry.get("defect_verification", {}).get("sources", {}).values():
+            if source["kind"] == "artifact":
+                sources.append(source)
         observation = entry.get("observation") or entry.get("verification_observation", {})
         sources.extend({"relative_path": path, "snapshot_hash": snapshot}
                        for path, snapshot in observation.get("source_snapshots", {}).items())
@@ -432,7 +461,7 @@ def empty_packet(role, attempt):
         "Each assessment must justify its recommendation."
     )
     if role == "reviewer":
-        version = "batch-exec/v4"
+        version = "batch-exec/v5"
         shape = {}
         packet_instructions += (
             " In the output items object, fill every displayed key exactly once, including a complete result "
@@ -557,6 +586,11 @@ def run_phase(store, root, batch_id, role, members, progress, *, char_limit=None
                 if stale:
                     store.phase_event(batch_id, "phase-superseded", dict(facts, stale=stale), now())
                     return 0
+            for run_id, result in prepared.items():
+                detail = {"stage": "defect-verification", "run_id": run_id}
+                require_pending_revision(store, inputs[run_id], role)
+                defect_verification.screen(store, root, batch_id, attempt, inputs[run_id], result,
+                                           inputs, char_limit, progress)
             rows = prepared
         if role == "proposal-assessor":
             # Validate every provisional answer before any evidence leaves the root.

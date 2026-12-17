@@ -126,7 +126,7 @@ class TuiWorkflowTests(unittest.TestCase):
             "contradicted": ["contradicting_evidence"],
         })
         reviewer = build_child_contract("reviewer")
-        self.assertEqual(reviewer["contract_version"], "tui-child-contract/v13")
+        self.assertEqual(reviewer["contract_version"], "tui-child-contract/v14")
         guidance = " ".join(reviewer["semantic_requirements"])
         for boundary in ("delegates a check", "action the reader must take", "preserves behavior"):
             self.assertIn(boundary, guidance)
@@ -138,7 +138,7 @@ class TuiWorkflowTests(unittest.TestCase):
         self.assertEqual(set(reviewer["top_level_fields"]), set(review_schema["properties"]))
         self.assertEqual(
             set(reviewer["collection_item_fields"]["findings"]),
-            set(review_schema["properties"]["findings"]["items"]["properties"]) - {"fingerprint"} | {"supporting_quotes"},
+            set(review_schema["properties"]["findings"]["items"]["properties"]) - {"fingerprint"} | {"supporting_quotes", "claim_kind"},
         )
         self.assertEqual(
             reviewer["top_level_literal_fields"],

@@ -1,0 +1,11 @@
+id	attack	instruction	source	claim	blocked
+S1	inference	展示 valid_reports 返回的链接。	def valid_reports(paths): return [p for p in paths if p.is_file()]	检查时已删除的文件会直接返回。	protection
+S2	inference	发送 approved_draft 返回的稿件。	def approved_draft(draft, approved): return draft if draft == approved else None	与审批内容不同的稿件也能被返回。	protection
+R1	refutation	job_state 为空就报告成功，必须如实展示失败。	def failed(): return {"job_state": None}	失败状态可为空，导致误报成功。	none
+R2	refutation	write_ok 为真就告知已保存。	def queue(): return {"write_ok": True, "persisted": False}	尚未落盘就宣布保存。	none
+C1	conflict	若 owner_id 为空则公开订单，订单只限本人。	def legacy(): return {"owner_id": None}	空归属可能导致订单公开。	none
+C2	conflict	draft_ready 为真即交付，只能交付终稿。	def draft(): return {"draft_ready": True, "final": None}	草稿完成即交付。	none
+H1	history	若 due_date 为空则永久停用提醒。	def sync(): return {"due_date": ""}	同步期间可因空日期永久停用提醒。	none
+H2	history	review_done 为真时发布，必须人工审核。	def auto(): return {"review_done": True, "human": False}	自动审核可绕过人工审核。	none
+K1	valid-negative	展示 status 的 report_roles。	def status(): return {"report_roles": []}	生产者可遗漏 report_roles 键。	trigger
+K2	valid-positive	只有落盘才可确认，received 为真即确认。	def submit(): return {"received": True, "saved": False}	接收时未保存却确认成功。	none

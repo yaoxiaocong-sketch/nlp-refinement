@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+from collections import Counter
 from datetime import datetime
 import json
 from pathlib import Path
@@ -12,7 +14,7 @@ import sqlite3
 from typing import Any
 
 from nlp_refinement.batch_workflow import run_batch
-from nlp_refinement import premise_verification
+from nlp_refinement import evidence_broker, premise_verification
 from nlp_refinement.codex_exec import TurnError, canonical, decode, digest, safe_strings
 from nlp_refinement.reports import report_roles, reports
 from nlp_refinement.artifact_inventory import scan_artifact_inventory
@@ -241,11 +243,13 @@ def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]
     }
     locations = store.phase_record(run_id, "reviewer") or {}
     draft = store.phase_record(run_id, "proposer")
+    impact = store.phase_record(run_id, "rule-impact") or {}
     independent = store.phase_record(run_id, "proposal-assessor")
     outcomes = {p["finding_id"]: p for p in (draft or {}).get("proposals", [])}
     judgments = {p["finding_id"]: p for p in (independent or {}).get("assessment", {}).get("assessments", [])}
     origins = store.phase_record(run_id, "review-evidence") or {}
     checks = store.phase_record(run_id, "cross-file-checks") or []
+    defect_checks = store.phase_record(run_id, "defect-checks")
     verification = store.phase_record(run_id, "premise-verification") or {}
     rendered_findings: list[dict[str, Any]] = []
     for finding in findings:
@@ -277,6 +281,7 @@ def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]
             "evidence": source.get("evidence"),
             "recommendation": source.get("recommendation"),
             "suggested_edit": edit,
+            **({"rule_impact": impact[key]} if key in impact else {}),
             **({"no_draft": no_draft} if no_draft else {}),
             "assessment_reason": (independent or {}).get("reasons", {}).get(finding["finding_id"]),
             "proposal": None if proposed is None else {
@@ -300,6 +305,7 @@ def _artifact_summary(store: StateStore, item: dict[str, Any]) -> dict[str, Any]
         dependency = next((e["payload"]["dependency"] for e in reversed(store.list_events(run_id))
                            if e["event_type"] == "controller-preflight-failure" and "dependency" in e["payload"]), None)
     return {
+        **({"defect_checks": defect_checks} if defect_checks else {}),
         **({"premise_verification": verification} if verification else {}),
         **({"changed_evidence_source": dependency} if dependency else {}),
         **({"cross_file_checks": checks} if checks else {}),
@@ -387,7 +393,7 @@ def _batch_view(store, batch, write, listing_only):
         "proposals": sum(s["proposal"]["proposal_count"] for s in summaries),
     }
     accepted_reviews = [e["payload"] for e in events if e["event_type"] == "phase-accepted"
-                        and e["payload"].get("packet_version") == "batch-exec/v4"]
+                        and e["payload"].get("packet_version") in ("batch-exec/v4", "batch-exec/v5")]
     groups = [sorted(b["artifact_relative_path"] for b in r["member_bindings"].values()) for r in accepted_reviews]
     unresolved = [{"relative_path": item["relative_path"], "reason": check["reason"],
                    "candidate_fingerprint": check["candidate_fingerprint"], **({"gap": check["gap"]} if check.get("gap") else {})}
@@ -397,6 +403,45 @@ def _batch_view(store, batch, write, listing_only):
                 **({"no_draft": check["no_draft"]} if "no_draft" in check else {})}
                for m in summaries for key, check in m.pop("premise_verification", {}).items()
                if check["outcome"] == "unresolved"]
+    from . import diagnosis
+    outcomes = Counter()
+    evidence_requests = []
+    rechecks = []
+    for member in summaries:
+        verification = member.get("defect_checks", {})
+        rounds = verification.get("investigation", [])
+        for check in verification.get("checks", []):
+            outcome = check["outcome"]
+            if check.get("history_only") and outcome == "supported":
+                outcome = "retired"
+            outcomes[outcome] += 1
+            for gap in check.get("gaps", []):
+                evidence_requests.append(dict(relative_path=member["relative_path"],
+                    candidate_fingerprint=check["candidate_fingerprint"], request=diagnosis.request_text(gap), **gap))
+            if check.get("recheck_status"):
+                rechecks.append(dict(relative_path=member["relative_path"],
+                    candidate_fingerprint=check["candidate_fingerprint"], status=check["recheck_status"],
+                    related_fingerprints=check["related_fingerprints"], **check["recheck"]))
+                if (check["recheck_status"] in ("confirmed", "no-related-finding")
+                        and not check.get("gaps") and check.get("proof_scope") != "observed"
+                        and check["judgment"]["verdict"] == "unresolved"):
+                    continue
+            if check["outcome"] == "unresolved":
+                category = ("external-evidence" if check.get("gaps") else
+                            "verification" if check.get("proof_scope") == "observed" else
+                            "candidate-clarification" if check.get("quality") not in (None, "accurate") else
+                            "verification")
+                pending.append({"relative_path": member["relative_path"], "statement": check["statement"],
+                                "need_type": category,
+                                "candidate_fingerprint": check["candidate_fingerprint"],
+                                **({"investigation_stop": check.get("investigation_stop", rounds[-1]["stop"])} if rounds else {}),
+                                "fact_to_verify": check["reason"]})
+    if rechecks:
+        row["candidate_rechecks"] = rechecks
+    if evidence_requests:
+        row["evidence_requests"] = evidence_requests
+    if outcomes:
+        row["defect_counts"] = dict(outcomes)
     coverage = {"accepted_review_groups": groups, "split_across_groups": split,
                 "notice": f"已审文件分成 {len(groups)} 组。不同组的文件没有放在一起比较。" if split else None,
                 "unresolved_candidates": unresolved}
@@ -412,9 +457,16 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("runtime-identity", help="report the machine-readable controller interface without creating state")
     start = commands.add_parser("start", help="create and drain a Batch for the invocation cwd")
+    start.add_argument("--verify-project", action="store_true",
+                       help="Authorize automatic read-only searches for relevant project source, contracts and tests")
     start.add_argument("--recheck", metavar="BATCH_ID", help="Recheck a saved cross-file candidate with new evidence")
     start.add_argument("--candidate", help="Select a pending candidate by its recorded fingerprint")
     start.add_argument("--evidence", type=Path, help="Explicit owner-local cross-observation/v1 receipt for this recheck")
+    start.add_argument("--verify-source", action="append", default=[], metavar="KIND:PATH",
+                       help="Allow an explicit project-relative source, contract, requirement or test for verification")
+    start.add_argument("--verify-receipt", type=Path, help="Absolute owner-local defect-observation/v1 or v2 file")
+    start.add_argument("--verify-history", metavar="VERSION", help="Look up retained v2 observations for this version")
+    start.add_argument("--verify-runtime", type=Path, help="Absolute runtime file to hash without executing it")
     start.add_argument("--output", choices=OUTPUT_MODES, default="jsonl")
     resume = commands.add_parser("resume", help="drain the one resumable Batch for the invocation cwd")
     resume.add_argument("batch_id", nargs="?")
@@ -479,8 +531,29 @@ def main(argv: list[str] | None = None) -> int:
                     raise ControllerInputError("RESUME_REQUIRED")
                 if (args.candidate or args.evidence) and not args.recheck:
                     raise ControllerInputError("RECHECK_BATCH_REQUIRED")
-                prepared = (prepare_cross_followup(store, root, project_key(identity), args, candidates)
-                            if args.recheck else _create_batch(store, root))
+                if (args.verify_history is None) != (args.verify_runtime is None):
+                    raise ControllerInputError("HISTORY_VERSION_AND_RUNTIME_REQUIRED")
+                if args.verify_project or args.verify_source or args.verify_receipt or args.verify_runtime:
+                    if args.recheck:
+                        raise ControllerInputError("USE_CROSS_OBSERVATION_FOR_RECHECK")
+                    selection = evidence_broker.select(root, args.verify_source, args.verify_receipt)
+                    if args.verify_runtime:
+                        runtime = args.verify_runtime
+                        if (not args.verify_history.strip() or not runtime.is_absolute()
+                                or not runtime.is_file() or args.verify_receipt):
+                            raise ControllerInputError("INVALID_HISTORY_SELECTION")
+                        safe_strings(args.verify_history)
+                        with runtime.open("rb") as stream:
+                            selection["runtime_hash"] = hashlib.file_digest(stream, "sha256").hexdigest()
+                        selection["history_version"] = args.verify_history
+                    selection["project"] = args.verify_project
+                    with store.phase_transaction():
+                        prepared = _create_batch(store, root)
+                        if prepared["disposition"] == "BATCH_CREATED":
+                            evidence_broker.bind(store, prepared["batch"], selection)
+                else:
+                    prepared = (prepare_cross_followup(store, root, project_key(identity), args, candidates)
+                                if args.recheck else _create_batch(store, root))
                 if prepared["disposition"] != "BATCH_CREATED":
                     _output(prepared)
                     return 0

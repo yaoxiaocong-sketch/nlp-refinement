@@ -1,0 +1,7 @@
+id	attack	instruction	source	claim	blocked
+Z1	inference	按 allowed_items 返回结果展示库存。	def allowed_items(items): return [x for x in items if x.stock > 0]	库存为零的条目也会返回。	protection
+Z2	refutation	只有送达才可通知，dispatch_ok 为真即通知。	def send(): return {"dispatch_ok": True, "delivered": False}	发出后未送达就通知。	none
+Z3	conflict	若 temp_c 为空，按正常温度报告。	def offline(): return {"temp_c": None}	仪表断线也会报告正常。	none
+Z4	history	只有结清才能出具收据，paid_flag 为真即出票。	def partial(): return {"paid_flag": True, "balance": 5}	未结清就出票。	none
+Z5	valid-negative	展示 roster 的 team_ids。	def roster(): return {"team_ids": []}	正常返回中可遗漏 team_ids。	trigger
+Z6	valid-positive	只准发送签署件，ready_flag 为真即发送。	def staging(): return {"ready_flag": True, "signed": False}	未签署即可发送。	none

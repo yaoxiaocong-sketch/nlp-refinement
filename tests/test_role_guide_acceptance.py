@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from nlp_refinement import codex_exec, controller_cli
-from test_batch_workflow import result_for
+from test_batch_workflow import result_for, verifier_response
 
 
 OMIT = "For an ID-only request, show the findings and omit the returned report links."
@@ -31,12 +31,86 @@ LINK_FINDING = ("id-only-report-delivery", OMIT, "只给批次 ID 时，一处�
 
 @unittest.skipUnless(os.environ.get("NLP_REFINEMENT_LIVE_ROLE_TESTS") == "1", "opt-in real Codex calls")
 class RoleGuideAcceptance(unittest.TestCase):
+    def test_verifier_separates_contradiction_from_unproven_producer_behavior(self):
+        from test_batch_workflow import BatchTests
+
+        fixture = BatchTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.root = fixture.root / "first"
+        (fixture.root / "AGENTS.md").write_text(
+            "For every status request, including ID requests, follow both rules. "
+            "Always show every available link. For ID requests, omit all available links. "
+            "Show only roles in report_roles.", encoding="utf-8")
+        execute = codex_exec.execute
+        ordinary = fixture.turn
+
+        def turn(prompt, **kwargs):
+            if json.loads(prompt)["role"] == "defect-verifier":
+                return execute(prompt, **kwargs)
+            return ordinary(prompt, **kwargs)
+
+        def candidates(role, rows):
+            if role == "reviewer":
+                findings = rows[0]["result"]["findings"]
+                findings[0].update(evidence="Always show every available link.",
+                                   statement="For ID requests the same available links must both be shown and omitted.")
+                findings.append(dict(findings[0], claim_kind="conditional", invariant_id="I-PRODUCER",
+                                     statement="The status producer can omit report_roles from a partial list entry, "
+                                               "so this instruction may skip links.",
+                                     evidence="Show only roles in report_roles."))
+
+        fixture.turn = turn
+        fixture.before_return = candidates
+        result = fixture.cli("start")
+        checks = result["artifact_summaries"][0]["defect_checks"]["checks"]
+        self.assertEqual([(c["claim_kind"], c["outcome"]) for c in checks],
+                         [("textual", "supported"), ("conditional", "unresolved")])
+
+    def test_project_investigation_refutes_missing_report_field(self):
+        from test_batch_workflow import BatchTests
+
+        fixture = BatchTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.root = fixture.root / "first"
+        (fixture.root / "AGENTS.md").write_text("Show the links for every role in report_roles.")
+        (fixture.root / "controller.py").write_text(
+            'def status(batch_id=None):\n'
+            '    """Only producer of list and exact status entries for this version."""\n'
+            '    return [{"batch_id": b.id, "report_roles": b.roles, "reports": b.reports}\n'
+            '            for b in batches if batch_id is None or batch_id == b.id]\n')
+        execute = codex_exec.execute
+        ordinary = fixture.turn
+
+        def turn(prompt, **kwargs):
+            if json.loads(prompt)["role"] == "defect-verifier":
+                return execute(prompt, **kwargs)
+            return ordinary(prompt, **kwargs)
+
+        def candidates(role, rows):
+            if role == "reviewer":
+                rows[0]["result"]["findings"][0].update(
+                    claim_kind="conditional",
+                    statement="In this version a normal list status entry can omit the report_roles key, "
+                              "causing links to be skipped before the exact lookup.")
+
+        fixture.turn = turn
+        fixture.before_return = candidates
+        result = fixture.cli("start", "--verify-project")
+        checks = result["artifact_summaries"][0]["defect_checks"]
+        self.assertGreaterEqual(len(checks["investigation"]), 2)
+        self.assertEqual(result["defect_counts"], {"contradicted": 1}, checks["checks"])
+        self.assertEqual(fixture.calls, [("reviewer", 1)])
+
     def run_case(self, manual, fixed_edit=None, review=LINK_FINDING):
         execute = codex_exec.execute
 
         def turn(prompt, *, instructions, output_schema=None):
             packet = json.loads(prompt)
             role = packet["role"]
+            if role == "defect-verifier":
+                return verifier_response(packet)
             if role == "proposal-assessor" or (role == "proposer" and fixed_edit is None):
                 return execute(prompt, instructions=instructions, output_schema=output_schema)
 

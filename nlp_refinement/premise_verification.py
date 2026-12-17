@@ -106,7 +106,7 @@ def observe(request, root, store, batch_id, data, finding):
                     "snapshot": data["snapshot_hash"], "relative_path": data["artifact_relative_path"]}
     if kind == "review-groups":
         groups = [event["payload"]["member_bindings"] for event in store.list_batch_events(batch_id)
-                  if event["event_type"] == "phase-accepted" and event["payload"].get("packet_version") == "batch-exec/v4"]
+                  if event["event_type"] == "phase-accepted" and event["payload"].get("packet_version") in ("batch-exec/v4", "batch-exec/v5")]
         sizes = [len(group) for group in groups if any(m["run_id"] == data["run_id"] for m in group.values())]
         if len(sizes) == 1:
             return {"kind": kind, "scope": "this batch only", "group_sizes": [len(g) for g in groups],

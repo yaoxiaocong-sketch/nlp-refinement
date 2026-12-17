@@ -148,7 +148,7 @@ def build_child_contract(role: str) -> dict[str, Any]:
             "output_schema": REVIEW_JUDGMENT_SCHEMA,
             "top_level_fields": sorted(_REVIEW_FIELDS),
             "top_level_literal_fields": dict(_REVIEW_TOP_LEVEL_LITERAL_FIELDS),
-            "collection_item_fields": {"findings": sorted(JUDGMENT_FINDING_FIELDS | {"supporting_quotes"})},
+            "collection_item_fields": {"findings": sorted(JUDGMENT_FINDING_FIELDS | {"supporting_quotes", "claim_kind"})},
             "field_constraints": {
                 "findings": {
                     "nonempty_string_fields": sorted(JUDGMENT_FINDING_FIELDS),
@@ -169,6 +169,7 @@ def build_child_contract(role: str) -> dict[str, Any]:
                 "This is the review disposition. A blocked action in the artifact does not by itself require "
                 "a blocking review disposition.",
                 "P0 requires direct or corroborated evidence.",
+                "Set claim_kind to textual for an intrinsic text defect, contractual for an interface conflict, conditional for a risk depending on a producer or execution path, or observed for an actual incident.",
                 "Each finding includes supporting_quotes, an array of {member_ref, quote} for every additional necessary passage, including other passages of the same file. The primary evidence belongs to the member receiving the proposed edit. Report a joint defect only once.",
                 "The root assigns each finding fingerprint. Omit it from your response.",
             ],
@@ -231,7 +232,7 @@ def build_child_contract(role: str) -> dict[str, Any]:
     else:
         raise WorkflowStateError("unsupported child role")
     canonical = {
-        "contract_version": {"reviewer": "tui-child-contract/v13", "proposer": "tui-child-contract/v9",
+        "contract_version": {"reviewer": "tui-child-contract/v14", "proposer": "tui-child-contract/v9",
                              "proposal-assessor": "tui-child-contract/v13"}[role],
         "output_mode": "exactly-one-json-object",
         **body,

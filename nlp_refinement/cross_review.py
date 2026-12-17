@@ -5,6 +5,9 @@ from .codex_exec import TurnError, canonical, reject_constant
 from .review_adapter import JUDGMENT_FINDING_FIELDS, REVIEW_JUDGMENT_SCHEMA, materialize_review_judgment, require_fields
 
 
+CLAIM_KINDS = ("textual", "contractual", "conditional", "observed")
+
+
 def object_schema(fields):
     return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
 
@@ -12,7 +15,7 @@ def object_schema(fields):
 def schema_member_limit(contract):
     # Each short ref is also one 16-character value in the evidence-source enum.
     enums = contract["field_constraints"]["findings"]["enum_fields"]
-    other_values = 2 + sum(len(choices) for choices in enums.values())
+    other_values = 2 + len(CLAIM_KINDS) + sum(len(choices) for choices in enums.values())
     return min(1000 - other_values, 15_000 // 16)
 
 
@@ -20,6 +23,7 @@ def review_output_schema(refs, contract):
     string = {"type": "string"}
     enums = contract["field_constraints"]["findings"]["enum_fields"]
     fields = {k: dict(type="string", enum=enums[k]) if k in enums else string for k in sorted(JUDGMENT_FINDING_FIELDS)}
+    fields["claim_kind"] = {"type": "string", "enum": list(CLAIM_KINDS)}
     fields["supporting_quotes"] = {"type": "array", "items": object_schema({
         "member_ref": {"type": "string", "enum": list(refs)}, "quote": string})}
     result = object_schema({"schema_version": dict(type="string", enum=[REVIEW_JUDGMENT_SCHEMA]),
@@ -85,7 +89,9 @@ def ground_judgment(row, owner, inputs, bindings):
     if isinstance(row.get("findings"), list):
         stripped["findings"] = []
         for index, finding in enumerate(row["findings"]):
-            require_fields(finding, JUDGMENT_FINDING_FIELDS | {"supporting_quotes"}, f"result.findings[{index}]")
+            require_fields(finding, JUDGMENT_FINDING_FIELDS | {"supporting_quotes", "claim_kind"}, f"result.findings[{index}]")
+            if finding["claim_kind"] not in CLAIM_KINDS:
+                raise TurnError("invalid-claim-kind")
             extra = finding["supporting_quotes"]
             if not isinstance(extra, list):
                 raise TurnError("invalid-supporting-quotes")
@@ -99,8 +105,10 @@ def ground_judgment(row, owner, inputs, bindings):
                 if source not in sources:
                     sources.append(source)
             source_sets.append(sources)
-            stripped["findings"].append({k: v for k, v in finding.items() if k != "supporting_quotes"})
+            stripped["findings"].append({k: v for k, v in finding.items() if k not in {"supporting_quotes", "claim_kind"}})
     materialized, locations = materialize_review_judgment(stripped, owner, source_sets=source_sets)
+    owner["claim_kinds"] = {finding["fingerprint"]: raw["claim_kind"]
+                            for finding, raw in zip(materialized["findings"], row["findings"], strict=True)}
     origins = {finding["fingerprint"]: {"evidence_sources": sources}
                for finding, sources in zip(materialized["findings"], source_sets, strict=True) if sources}
     return materialized, locations, origins

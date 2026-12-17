@@ -75,7 +75,7 @@ MODEL = "gpt-6.2-sol"
 
 def role_instructions(role):
     """Read only trusted package resources, at dispatch time."""
-    if role not in {"reviewer", "proposer", "proposal-assessor"}:
+    if role not in {"reviewer", "defect-verifier", "proposer", "proposal-assessor"}:
         raise ValueError("unknown workflow role")
     try:
         raw = resources.files("nlp_refinement.resources").joinpath(f"{role}.md").read_bytes()

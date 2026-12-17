@@ -43,7 +43,7 @@ class CliDistributionTests(unittest.TestCase):
         resource_root = ROOT / "nlp_refinement" / "resources"
         self.assertTrue((resource_root / "schemas" / "v6" / "review-result.schema.json").is_file())
         self.assertTrue((resource_root / "schemas" / "inventory" / "v3" / "artifact-inventory.schema.json").is_file())
-        guides = ["reviewer.md", "proposer.md", "proposal-assessor.md"]
+        guides = ["reviewer.md", "defect-verifier.md", "proposer.md", "proposal-assessor.md"]
         for guide in guides:
             self.assertTrue((resource_root / guide).is_file())
         self.assertEqual(

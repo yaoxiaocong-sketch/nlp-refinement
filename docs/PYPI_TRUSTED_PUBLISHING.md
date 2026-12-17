@@ -70,7 +70,33 @@ For every new version, the publisher must follow this order:
 5. In GitHub Actions, manually run `pypi-publish.yml` for that tag. The
    workflow downloads, re-verifies and publishes the exact GitHub Release
    wheel; it does not run a build command.
+6. For a local upgrade, install the verified wheel and matching Plugin tag.
+   Complete the registration and default lookup check below before reporting
+   that the local installation is ready.
 
 The single wheel is publisher-built, rather than independently rebuilt by CI.
 CI proves the committed source tests and verifies the released bytes; it does
 not claim reproducible builds across toolchains.
+
+## Finish a local release installation
+
+Use the installed Plugin root reported by Codex and the absolute controller path
+from the installation. Run this from the matching release checkout.
+
+```sh
+python3 scripts/prepare_runtime_release.py --root "$PWD" \
+  --finalize-install "$CONTROLLER" --plugin-root "$INSTALLED_PLUGIN_ROOT"
+```
+
+Require exit code 0 and `INSTALL_VERIFIED`. The command verifies both executables
+through the installed setup script and refreshes the version and fingerprint in
+the user registration. A fresh process then checks both commands through default
+Plugin lookup and must report the registered path. This also covers upgrades
+where the launcher bytes did not change. The command never installs a package
+or starts a review.
+
+`DIFFERENT_RUNTIME_SELECTED` leaves the existing selection intact. Ask the owner
+which installation to use before changing it. If default diagnosis fails after
+registration, the selection may already have been written. Inspect the returned
+stage and diagnostic before reporting success. Wheel preparation and CI do not
+change user registration.

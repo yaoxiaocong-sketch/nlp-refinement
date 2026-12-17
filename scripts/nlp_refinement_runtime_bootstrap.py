@@ -262,7 +262,8 @@ def selection_file() -> Path:
     return base / PACKAGE_NAME / "runtime.json"
 
 
-def selected_controller(version: str) -> Path | None:
+def read_selection_record() -> dict | None:
+    """Read owner-only metadata. Never use this alone to authorize execution."""
     path = selection_file()
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -281,6 +282,14 @@ def selected_controller(version: str) -> Path | None:
     selected = record.get("controller")
     if not isinstance(selected, str) or not Path(selected).is_absolute() or "\x00" in selected:
         raise ValueError(f"Invalid controller path in {path}")
+    return record
+
+
+def selected_controller(version: str) -> Path | None:
+    record = read_selection_record()
+    if record is None:
+        return None
+    selected = record["controller"]
     if record.get("version") != version:
         raise ValueError(f"Selected runtime {selected} was registered for {record.get('version')}, expected {version}")
     controller = Path(selected)

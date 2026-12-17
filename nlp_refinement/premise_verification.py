@@ -12,7 +12,10 @@ from .tui_workflow import read_current_artifact_bytes, build_child_contract, is_
 SETUP_SKILL = ".agents/skills/nlp-refine-setup/SKILL.md"
 SETUP = "scripts/nlp_refinement_runtime_setup.py"
 BOOTSTRAP = "scripts/nlp_refinement_runtime_bootstrap.py"
-REGISTERED_BOOTSTRAP = "ee53278d53816963b01084795a714274d252567dcfd668f96dfa7026bb7747eb"
+REGISTERED_BOOTSTRAPS = {
+    "ee53278d53816963b01084795a714274d252567dcfd668f96dfa7026bb7747eb",
+    "91e3a07acf98382c9719a16ead8f43d1e9a2dff2af452599b4ca52641f255c0a",  # Same checks with owner-only record reading factored out.
+}
 
 
 def preview_order(root):
@@ -22,12 +25,9 @@ def preview_order(root):
     # Ignore formatting and allow the four known operands to change order.
     legacy = {SETUP: "043cf6f4c3491cc279e3ff6851cb78bd084af188b642c0767883e18080cced97",
               BOOTSTRAP: "c6dd542db1518f2f53449f7a505364abc71276794a89743c98248a51ff2d872f"}
-    vetted = {
-        SETUP: "7340b4ab914968317fc5f117a75c668d203d2a6d94613fde4e136ae42b2a904e",
-        BOOTSTRAP: REGISTERED_BOOTSTRAP,
-    }
+    registered_setup = "7340b4ab914968317fc5f117a75c668d203d2a6d94613fde4e136ae42b2a904e"
     snapshots, signatures, ordered = {}, {}, []
-    for path in vetted:
+    for path in (SETUP, BOOTSTRAP):
         _, raw = read_current_artifact_bytes(root, path)
         tree = ast.parse(raw.decode("utf-8"))
         if path == SETUP:
@@ -51,7 +51,7 @@ def preview_order(root):
                 call, = calls
                 flag = "--version" if isinstance(call.func, ast.Name) else "runtime-identity"
                 ordered.append({"program": call.args[0].id, "check": flag, "line": operand.lineno})
-    if signatures not in (legacy, vetted):
+    if signatures != legacy and (signatures[SETUP] != registered_setup or signatures[BOOTSTRAP] not in REGISTERED_BOOTSTRAPS):
         return None
     selection = ("controller resolved from inherited PATH" if signatures == legacy else
                  "registered controller, otherwise inherited PATH")
@@ -77,7 +77,7 @@ def cross_observation(root, gap, sources):
         snapshots = {DIAGNOSTIC: digest(raw)}
         if signature == REGISTERED_DIAGNOSIS:
             _, helper = read_current_artifact_bytes(root, BOOTSTRAP)
-            if digest(ast.unparse(ast.parse(helper.decode("utf-8"))).encode()) != REGISTERED_BOOTSTRAP:
+            if digest(ast.unparse(ast.parse(helper.decode("utf-8"))).encode()) not in REGISTERED_BOOTSTRAPS:
                 return None
             snapshots[BOOTSTRAP] = digest(helper)
     except (OSError, ValueError, SyntaxError, RecursionError):

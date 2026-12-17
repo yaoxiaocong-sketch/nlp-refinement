@@ -12,7 +12,7 @@ The same commands back the Codex Plugin Skill `$nlp-review-propose`. Invoking th
 
 The reviewer identifies candidates. Before accepting the review, the controller sends each file's remaining candidates to a fresh, tool-disabled defect verifier. This step receives the claims and evidence without proposed edits or severity ratings. The controller checks quote membership, proof requirements and current snapshots. Only supported findings owned by the NL file reach the proposer. An independent assessor then checks the committed draft and original premise. Execution permissions come from the invoking environment.
 
-### Candidate checks in 0.20.0
+### Candidate checks in 0.20.1
 
 M0+E is the default. Only an accurate, supported claim about the reviewed file goes directly to independent verification. For other first-pass results, the verifier revisits the relevant instruction in the same response. It can report a new finding about the same problem, explain why no change is needed, or request specific evidence. A replacement has its own identity and must pass the evidence checks and independent verification. The original remains in the review history. A failed independent check does not reinstate an earlier candidate.
 
@@ -97,7 +97,7 @@ codex plugin marketplace add https://github.com/yaoxiaocong-sketch/nlp-refinemen
 codex plugin add nlp-refinement-cli@nlp-refinement
 ```
 
-In a new Codex session, use `$nlp-refine-setup` to preview and confirm the pinned CLI installation. For a terminal-only installation, install `nlp-refinement-cli==0.20.0` from PyPI. Verify that `nlp-refinement-controller runtime-identity` reports version `0.20.0`, the intended executable and interface `nlp-refinement-batch-codex-exec/v1`.
+In a new Codex session, use `$nlp-refine-setup` to preview and confirm the pinned CLI installation. For a terminal-only installation, install `nlp-refinement-cli==0.20.1` from PyPI. Verify that `nlp-refinement-controller runtime-identity` reports version `0.20.1`, the intended executable and interface `nlp-refinement-batch-codex-exec/v1`.
 
 ```sh
 python3 -m unittest discover -s tests -v

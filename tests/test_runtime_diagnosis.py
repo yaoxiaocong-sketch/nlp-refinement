@@ -72,7 +72,7 @@ class RuntimeDiagnosisTests(unittest.TestCase):
         self.assertEqual(result["executable"], str(candidate))
         self.assertEqual(self.calls.read_text().splitlines(), [f"{candidate} ['runtime-identity']"])
 
-    def test_plugin_selection_survives_fresh_process_and_path_conflict(self):
+    def real_commands(self):
         # Real console entry points; only the enclosing user-directory layout is disposable.
         scripts = {"nlp-refinement": "refine", CONTROLLER: "controller_cli"}
         for name, module in scripts.items():
@@ -80,7 +80,10 @@ class RuntimeDiagnosisTests(unittest.TestCase):
             exe.write_text(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(ROOT)!r})\n"
                            f"from nlp_refinement.{module} import main\nraise SystemExit(main())\n")
             exe.chmod(0o700)
-        controller = self.runtime / CONTROLLER
+        return self.runtime / CONTROLLER
+
+    def test_plugin_selection_survives_fresh_process_and_path_conflict(self):
+        controller = self.real_commands()
         config = self.root / "config"
         env = dict(os.environ, PATH=str(self.bin), XDG_CONFIG_HOME=str(config))
         self.diagnose("--scripts-dir", self.runtime, success=True)
@@ -103,6 +106,58 @@ class RuntimeDiagnosisTests(unittest.TestCase):
         invalid = self.diagnose()
         self.assertEqual((invalid["code"], invalid["next_action"]), ("INVALID_RUNTIME_SELECTION", "repair-selected-installation"))
         self.assertIn(str(controller), invalid["reason"])
+
+    def finalize(self, controller, success=True, plugin=ROOT):
+        run = subprocess.run(
+            [sys.executable, "-IB", ROOT / "scripts/prepare_runtime_release.py", "--root", ROOT,
+             "--finalize-install", controller, "--plugin-root", plugin],
+            cwd=self.root, env=dict(os.environ, XDG_CONFIG_HOME=str(self.root / "config"), PATH=str(self.bin)),
+            capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0 if success else 2, run.stderr or run.stdout)
+        return json.loads(run.stdout)
+
+    def test_release_refreshes_stale_registration_and_checks_default_entry(self):
+        controller = self.real_commands()
+        record = self.root / "config/nlp-refinement-cli/runtime.json"
+        self.assertEqual(self.finalize(controller)["status"], "INSTALL_VERIFIED")
+        old = dict(json.loads(record.read_text()), version="0.19.2")
+        record.write_text(json.dumps(old))
+        self.assertEqual(self.diagnose()["code"], "INVALID_RUNTIME_SELECTION")
+        self.assertEqual(self.diagnose("--candidate", controller, success=True)["status"], "COMPATIBLE")
+        self.assertEqual(self.finalize(controller)["source"], "registered")
+        self.assertEqual(json.loads(record.read_text()), dict(old, version=CLI_VERSION))
+        self.assertEqual(self.diagnose("--maintenance", success=True)["executable"], str(controller))
+
+    def test_release_leaves_other_installation_selected(self):
+        controller = self.real_commands()
+        self.finalize(controller)
+        shutil.copytree(self.runtime, self.bin, dirs_exist_ok=True)
+        result = self.finalize(self.bin / CONTROLLER, success=False)
+        self.assertEqual(result["code"], "DIFFERENT_RUNTIME_SELECTED")
+        self.assertEqual(self.diagnose(success=True)["executable"], str(controller))
+
+    def test_release_requires_compatible_sibling_before_registration(self):
+        controller = self.real_commands()
+        (self.runtime / CLI).unlink()
+        result = self.finalize(controller, success=False)
+        self.assertEqual(result["code"], "INVALID_SELECTED_RUNTIME")
+        self.assertFalse((self.root / "config/nlp-refinement-cli/runtime.json").exists())
+
+    def test_release_rejects_path_only_success_after_registration(self):
+        controller = self.real_commands()
+        plugin = self.root / "plugin"
+        for name in ("plugin.json", ".codex-plugin/plugin.json", "runtime-bootstrap-config.json",
+                     "nlp_refinement/version.py", "nlp_refinement/__init__.py",
+                     "scripts/nlp_refinement_runtime_bootstrap.py", "scripts/nlp_refinement_runtime_setup.py"):
+            (plugin / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, plugin / name)
+        # Simulate a separate process that only sees the PATH executable.
+        (plugin / SCRIPT.relative_to(ROOT)).write_text(
+            'import json,sys\nassert sys.argv[1:] == ["--maintenance"]\n'
+            'print(json.dumps({"status":"COMPATIBLE","source":"path"}))\n')
+        result = self.finalize(controller, success=False, plugin=plugin)
+        self.assertEqual(result["code"], "DEFAULT_RUNTIME_CHECK_FAILED")
+        self.assertEqual(result["stage"], "default-diagnosis")
 
     def test_candidate_rejects_wrong_version_interface_and_identity_before_reopening(self):
         for field, value in (("distribution_version", "0.17.1"), ("interface_version", "wrong"),

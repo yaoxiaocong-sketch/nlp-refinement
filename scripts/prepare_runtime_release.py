@@ -5,7 +5,8 @@ This script deliberately does not build a distribution.  The publisher builds
 one wheel first, then this script reads those exact bytes and writes the two
 non-package records consumed by the Plugin bootstrap: the release manifest and
 its hash-pinning configuration.  It refuses to replace an existing versioned
-release manifest.
+release manifest. The separate --finalize-install mode registers and verifies
+the installed runtime after publication.
 """
 
 from __future__ import annotations
@@ -15,6 +16,8 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
 import tomllib
 import zipfile
@@ -195,22 +198,83 @@ def run(*, root: Path, wheel: Path, apply: bool) -> dict[str, object]:
     if not manifest_path.exists():
         _write_new(manifest_path, release_bytes)
     _write_new(config_path, config_bytes)
-    return {**plan, "status": "PREPARED", "next_action": "Commit these records, upload this exact wheel and manifest to the GitHub Release, then run the manual PyPI workflow."}
+    return {**plan, "status": "PREPARED", "next_action": "Commit these records, upload this exact wheel and manifest to the GitHub Release, then run the manual PyPI workflow. After local installation run --finalize-install with --plugin-root."}
+
+
+def _plugin_command(script: Path, *args: str | Path) -> dict:
+    proc = subprocess.run([sys.executable, "-IB", script, *args], capture_output=True,
+                          text=True, timeout=30, check=False)
+    result = json.loads(proc.stdout)
+    if not isinstance(result, dict):
+        raise ValueError("Invalid Plugin command result")
+    if proc.returncode and result.get("status") != "BLOCKED":
+        raise ValueError(f"{script.name} exited with {proc.returncode}")
+    return result
+
+
+def finalize_install(root: Path, plugin_root: Path, controller: Path) -> dict:
+    """Register the explicitly installed pair, then test lookup without a path override."""
+    if not plugin_root.is_absolute() or not controller.is_absolute():
+        return _blocked("ABSOLUTE_PATH_REQUIRED")
+    version = _source_version(root)
+    manifest = _read_json(plugin_root / ".codex-plugin/plugin.json") or {}
+    if not version or manifest.get("version") != version or manifest.get("name") != PLUGIN_NAME:
+        return _blocked("INSTALLED_PLUGIN_MISMATCH")
+
+    # Load from the publisher checkout even when Python runs with -I.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import nlp_refinement_runtime_bootstrap as bootstrap
+    finally:
+        sys.path.pop(0)
+    scripts = plugin_root / "scripts"
+    stage = "selection"
+    try:
+        expected = str(controller.resolve(strict=True))
+        prior = bootstrap.read_selection_record()
+        if prior and prior["controller"] != expected:
+            return _blocked("DIFFERENT_RUNTIME_SELECTED", selected=prior["controller"], requested=expected)
+        stage = "registration"
+        setup = _plugin_command(scripts / "nlp_refinement_runtime_setup.py",
+                                "--plugin-root", plugin_root, "--select-controller", controller)
+        if (setup.get("status") != "ALREADY_INSTALLED" or setup.get("plugin_default_registered") is not True
+                or setup.get("cli_version") != version or setup.get("executable") != expected):
+            return _blocked(setup.get("code", "REGISTRATION_FAILED"), stage=stage, result=setup)
+        stage = "default-diagnosis"
+        check = _plugin_command(scripts / "nlp_refinement_runtime_diagnose.py", "--maintenance")
+        if (check.get("status") != "COMPATIBLE" or check.get("source") != "registered"
+                or check.get("distribution_version") != version or check.get("executable") != expected
+                or check.get("maintenance_executable") != str(Path(expected).with_name("nlp-refinement"))):
+            return _blocked("DEFAULT_RUNTIME_CHECK_FAILED", stage=stage, result=check)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        return _blocked("INSTALL_VERIFICATION_FAILED", stage=stage, reason=str(error))
+    return {**check, "status": "INSTALL_VERIFIED", "selection_file": str(bootstrap.selection_file())}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Prepare pinned Plugin release records for one existing wheel.")
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--wheel", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--wheel", type=Path)
+    mode.add_argument("--finalize-install", type=Path, metavar="CONTROLLER",
+                      help="Register and check an installed controller by absolute path")
+    parser.add_argument("--plugin-root", type=Path, help="Installed Plugin root for --finalize-install")
     parser.add_argument("--apply", action="store_true", help="Write the planned release manifest and bootstrap configuration.")
     args = parser.parse_args(argv)
     expected_script = (args.root.resolve(strict=False) / "scripts" / Path(__file__).name).resolve(strict=False)
     if expected_script != Path(__file__).resolve(strict=True):
         print(json.dumps(_blocked("RELEASE_PREPARER_ROOT_MISMATCH"), sort_keys=True))
         return 2
-    result = run(root=args.root, wheel=args.wheel, apply=args.apply)
+    if args.finalize_install is not None:
+        if args.apply or args.plugin_root is None:
+            parser.error("--finalize-install requires --plugin-root and cannot use --apply")
+        result = finalize_install(args.root, args.plugin_root, args.finalize_install)
+    else:
+        if args.plugin_root is not None:
+            parser.error("--plugin-root requires --finalize-install")
+        result = run(root=args.root, wheel=args.wheel, apply=args.apply)
     print(json.dumps(result, sort_keys=True))
-    return 0 if result["status"] in {"PLAN_READY", "PREPARED"} else 2
+    return 0 if result["status"] in {"PLAN_READY", "PREPARED", "INSTALL_VERIFIED"} else 2
 
 
 if __name__ == "__main__":

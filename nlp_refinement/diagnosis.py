@@ -112,7 +112,9 @@ def finish_rechecks(checks):
         if not c.get("recheck", {}).get("quote"):
             continue
         related = [by_id[key] for key in c["related_fingerprints"]]
-        if any(d["outcome"] == "supported" for d in related):
+        if c.get("pending_relations"):
+            status = "verification-pending"
+        elif any(d["outcome"] == "supported" for d in related):
             status = "confirmed"
         elif c["gaps"]:
             status = "evidence-needed"

@@ -70,7 +70,7 @@ class Cases(unittest.TestCase):
     def test_accurate_excluded_recover_with_single_shared_audit(self):
         self.prepare(discoveries=[NEW,NEW],review=RECHECK)
         x=self.cli('start')
-        self.assertEqual(self.versions,['defect/v1','causal-check/v1'])
+        self.assertEqual(self.versions,['defect/v2','causal-check/v1'])
         self.assertEqual(x['defect_counts'],{'contradicted':1,'supported':1})
         self.assertEqual(x['review_counts']['proposals'],1)
         self.assertEqual(x['artifact_summaries'][0]['findings'][0]['statement'],NEW['statement'])
@@ -105,28 +105,28 @@ class Cases(unittest.TestCase):
         self.assertEqual(x['pending_verification'],[])
         self.assertEqual(x['candidate_rechecks'][0]['status'],'confirmed')
         self.assertEqual(x['review_counts']['proposals'],1)
-        self.assertEqual(self.versions,['defect/v1','causal-check/v1'])
+        self.assertEqual(self.versions,['defect/v2','causal-check/v1'])
 
     def test_recheck_for_accurate_unresolved_policy(self):
         self.prepare(verdict='unresolved',gaps=[GAP],review=RECHECK)
         x=self.cli('start')
         self.assertEqual(x['candidate_rechecks'][0]['status'],'evidence-needed')
         self.assertEqual(x['pending_verification'][0]['need_type'],'external-evidence')
-        self.assertEqual(self.versions,['defect/v1'])
+        self.assertEqual(self.versions,['defect/v2'])
 
     def test_accurate_supported_no_new_search(self):
         self.prepare(verdict='supported')
         x=self.cli('start')
         self.assertNotIn('candidate_rechecks',x)
         self.assertEqual(x['review_counts']['proposals'],1)
-        self.assertEqual(self.versions,['defect/v1','causal-check/v1'])
+        self.assertEqual(self.versions,['defect/v2','causal-check/v1'])
 
     def test_internal_ambiguity_not_user_task(self):
         self.prepare(quality='ambiguous',verdict='unresolved',review=RECHECK)
         x=self.cli('start')
         self.assertEqual(x['pending_verification'],[])
         self.assertEqual(x['candidate_rechecks'][0]['status'],'no-related-finding')
-        self.assertEqual(self.versions,['defect/v1'])
+        self.assertEqual(self.versions,['defect/v2'])
 
     def test_local_end_does_not_resolve_missing_incident_receipts(self):
         self.prepare(quality='incomplete',verdict='unresolved',review=RECHECK,observed=True)
@@ -145,7 +145,7 @@ class Cases(unittest.TestCase):
         self.prepare(**kw)
         x=self.cli('start',expected=2)
         self.assertEqual(x['diagnostic'],'invalid-candidate-diagnosis')
-        self.assertEqual(self.versions,['defect/v1'])
+        self.assertEqual(self.versions,['defect/v2'])
         self.assertEqual(x['review_counts']['reviewed_files'],0)
 
     def test_missing_recheck(self):
@@ -208,14 +208,14 @@ class Cases(unittest.TestCase):
         x=self.cli('start')
         self.assertEqual(x['review_counts']['proposals'],0)
         self.assertEqual(x['candidate_rechecks'][0]['status'],'verification-pending')
-        self.assertEqual(self.versions,['defect/v1'])
+        self.assertEqual(self.versions,['defect/v2'])
 
     def test_forged_conditional_quote_rejects_phase(self):
         new=dict(NEW,type='conditional',protection='absent',
                  citations=[dict(document='target',quote='伪造',use='expectation')])
         self.prepare(quality='incomplete',verdict='supported',review=RECHECK,discoveries=[new])
         x=self.cli('start','--verify-project',expected=2)
-        self.assertEqual(x['diagnostic'],'defect-quote-not-in-snapshot')
+        self.assertEqual(x['diagnostic'],'invalid-citation-anchor')
         self.assertEqual(x['review_counts']['reviewed_files'],0)
         self.assertEqual(self.versions,['defect/v2'])
 

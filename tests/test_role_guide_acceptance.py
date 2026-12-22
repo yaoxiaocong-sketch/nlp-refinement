@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from nlp_refinement import codex_exec, controller_cli
-from test_batch_workflow import result_for, verifier_response
+from test_batch_workflow import result_for, verifier_response, wire_fixture
 
 
 OMIT = "For an ID-only request, show the findings and omit the returned report links."
@@ -60,6 +60,7 @@ class RoleGuideAcceptance(unittest.TestCase):
                                                "so this instruction may skip links.",
                                      evidence="Show only roles in report_roles."))
 
+        fixture.native_verifier = True
         fixture.turn = turn
         fixture.before_return = candidates
         result = fixture.cli("start")
@@ -95,11 +96,18 @@ class RoleGuideAcceptance(unittest.TestCase):
                     statement="In this version a normal list status entry can omit the report_roles key, "
                               "causing links to be skipped before the exact lookup.")
 
+        fixture.native_verifier = True
         fixture.turn = turn
         fixture.before_return = candidates
         result = fixture.cli("start", "--verify-project")
         checks = result["artifact_summaries"][0]["defect_checks"]
-        self.assertGreaterEqual(len(checks["investigation"]), 2)
+        # A producer can already be found in the default pre-verdict lookup.
+        self.assertTrue(checks["investigation"])
+        self.assertTrue(any(source.get("relative_path") == "controller.py"
+                            for source in checks["sources"].values()))
+        self.assertTrue(any(checks["sources"][ref["document"]].get("relative_path") == "controller.py"
+                            and ref["use"] == "counterevidence"
+                            for ref in checks["checks"][0]["judgment"]["citations"]))
         self.assertEqual(result["defect_counts"], {"contradicted": 1}, checks["checks"])
         self.assertEqual(fixture.calls, [("reviewer", 1)])
 
@@ -142,7 +150,7 @@ class RoleGuideAcceptance(unittest.TestCase):
             target.write_text(manual, encoding="utf-8")
             args = ["--state-root", str(Path(temp) / "state"), "start", "--output", "tui-final"]
             out = io.StringIO()
-            with chdir(root), redirect_stdout(out), patch.object(codex_exec, "execute", turn):
+            with chdir(root), redirect_stdout(out), patch.object(codex_exec, "execute", wire_fixture(turn)):
                 code = controller_cli.main(args)
             view = json.loads(out.getvalue().splitlines()[-1])
             self.assertEqual((code, view.get("workflow_status")), (0, "COMPLETE"), view.get("last_event", view))

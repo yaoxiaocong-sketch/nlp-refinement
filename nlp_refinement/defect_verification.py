@@ -2,11 +2,14 @@
 import re
 import time
 
+from . import anchors, proof_scope, recovery_links, span
 from . import diagnosis, causal_check, codex_exec, evidence_broker, investigation
 from .codex_exec import TurnError, canonical, decode, digest, safe_strings
 from .cross_review import CLAIM_KINDS, object_schema
 from .state_store import ReusedThread
 
+
+VERIFICATION_POLICY = "V12"
 
 OPTIONS = {
     "kind": CLAIM_KINDS,
@@ -26,8 +29,9 @@ JUDGMENT = object_schema({
     "citations": {"type": "array", "items": CITATION},
 })
 REQUEST = object_schema({"kind": {"type": "string", "enum": list(investigation.KINDS)},
-                         "symbol": TEXT, "question": TEXT})
-PROJECT_JUDGMENT = object_schema({**JUDGMENT["properties"], "requests": {"type": "array", "items": REQUEST}})
+                         "symbol": {"type": "string", "pattern": "^" + investigation.IDENTIFIER_BODY + "$"},
+                         "question": TEXT})
+PROJECT_JUDGMENT = object_schema({**JUDGMENT["properties"], "requests": {"type": "array", "items": REQUEST, "maxItems": 4}})
 
 
 def validate(row, documents):
@@ -60,13 +64,15 @@ def conflicting_verdict(row, needs):
         or (not needs["behavior"] and row["reachability"] != "not-applicable"))
 
 
-def decide(row, finding, documents, claim_kind):
+def decide(row, finding, documents, claim_kind, mode="standard"):
     uses = validate(row, documents)
     observations = {documents[ref["document"]]["observation_id"] for ref in row["citations"]
                     if "observation_id" in documents[ref["document"]]}
     if len(observations) > 1:
         return "unresolved", "需用同一次运行的输入、接口结果、持久化和最终输出核对因果链。"
     needs = causal_check.requirements(row, finding, claim_kind)
+    if proof_scope.eligible(finding, claim_kind, row) and proof_scope.route(row, documents, mode):
+        needs["basis"] = mode
     if needs["behavior"] and row["verdict"] in ("supported", "contradicted"):
         gap = investigation.version_gap(finding.get("evidence", ""), row["citations"], documents)
         if gap:
@@ -112,7 +118,10 @@ def decide(row, finding, documents, claim_kind):
     if needs["contract"] and "contract" not in uses["expectation"]:
         return "unresolved", "缺少对应接口契约的直接依据。"
     if needs["behavior"]:
-        if (row["reachability"] != "reachable" or not uses["trigger"] & causal_check.PRODUCERS
+        producers = causal_check.PRODUCERS
+        if needs.get("basis") == "rule-conditional":
+            producers = producers | {"artifact", "contract"}
+        if (row["reachability"] != "reachable" or not uses["trigger"] & producers
                 or not uses["path"]):
             return "unresolved", "需核实真实生产者能否产生该输入，并追踪执行路径。"
         if needs["observed"]:
@@ -134,17 +143,26 @@ def verification_guide(version):
                   "若推导依赖假设存在额外版本、实现、调用关系或业务规则，主动核对其依据。"
                   "检索不可见不能证明执行者也无法取得规则。仅条件性的行为风险不能当作原文自身矛盾。"
                   "在现有 expectation 和 consequence 中说明依据及不确定之处。")
-    return guide
+    return guide + (span.RULE if version == causal_check.POLICY else anchors.RULE)
 
 
 def verify(store, batch_id, attempt, data, packet, limit, progress):
     instructions = verification_guide(packet["version"])
+    if data.get("adjudication"):
+        instructions += proof_scope.ADJUDICATION
     schema = object_schema({"items": object_schema({key: {"$ref": "#/$defs/judgment"} for key in packet["items"]})})
     project = "investigation" in packet
     schema["$defs"] = {"judgment": diagnosis.schema(PROJECT_JUDGMENT if project else JUDGMENT)}
     blind = packet["version"] == causal_check.POLICY
     if blind:
-        schema["$defs"] = {"judgment": causal_check.PROOF, "link": causal_check.LINK}
+        original_documents = packet["documents"]
+        schema["$defs"] = {"judgment": causal_check.PROOF, "link": span.LINK}
+        packet = span.numbered(packet)
+    else:
+        packet, schema, table = anchors.prepare(packet, schema)
+    proof_scope.extend(schema)
+    if blind:
+        instructions += recovery_links.extend(schema, packet["items"])
     safe_strings(packet)
     wire = canonical(packet)
     if len(wire) > limit:
@@ -153,17 +171,17 @@ def verify(store, batch_id, attempt, data, packet, limit, progress):
                "prompt_sha256": digest(wire.encode()), "prompt_chars": len(wire), "prompt_bytes": len(wire.encode()),
                "instructions_sha256": digest(instructions.encode()),
                "output_schema_sha256": digest(canonical(schema).encode())}
-    identity = digest(canonical([causal_check.POLICY, packet["version"], data["claim_kinds"], receipt["model"], receipt["prompt_sha256"],
+    identity = digest(canonical([VERIFICATION_POLICY, causal_check.POLICY, packet["version"], data["claim_kinds"], receipt["model"], receipt["prompt_sha256"],
                                  receipt["instructions_sha256"], receipt["output_schema_sha256"]]).encode())
-    reusable = not blind and not any(doc["kind"] in ("owner-observation", "isolated-experiment", "cross-receipt")
+    reusable = not blind and not data.get("adjudication") and not any(doc["kind"] in ("owner-observation", "isolated-experiment", "cross-receipt")
                        for doc in packet["documents"].values())
     # Only cache a project turn after searching again. A new producer can appear even
     # when the NL snapshot is unchanged. The fresh packet binds every matched excerpt.
-    if project and (packet["investigation"].get("incomplete") or packet["investigation"].get("reconsider") or
-                    not any(doc.get("discovered") for doc in packet["documents"].values())):
+    if project and (packet["investigation"].get("incomplete") or packet["investigation"].get("reconsider")):
         reusable = False
     cached = store.retained_premise_result(data["run_id"], identity) if reusable else None
-    if cached and cached[1].get("audit"):
+    if cached and cached[1].get("audit") and proof_scope.cache_matches(cached[1], packet["items"]):
+        data.setdefault("basis", {}).update(cached[1]["basis"])
         source_run, prior = cached
         data.setdefault("cached_refutations", {})[identity] = list(packet["items"])
         return prior["items"], dict(prior["receipt"], source_run=source_run), identity
@@ -188,6 +206,15 @@ def verify(store, batch_id, attempt, data, packet, limit, progress):
     safe_strings(result)
     if not isinstance(result, dict) or result.keys() != {"items"}:
         raise TurnError("invalid-defect-response")
+    rows = result["items"]
+    if not isinstance(rows, dict) or rows.keys() != packet["items"].keys():
+        raise TurnError("incomplete-causal-coverage" if blind else "incomplete-defect-coverage")
+    proof_scope.take(rows, blind, data)
+    if not blind:
+        anchors.restore(rows, table)
+    else:
+        recovery_links.take(data, packet["items"], rows)
+        result["items"] = span.restore(result["items"], original_documents)
     return result["items"], receipt, identity if reusable else None
 
 
@@ -198,14 +225,26 @@ def investigation_key(data, finding):
     return digest(canonical(["investigation-leads/v1", anchor]).encode())
 
 
+def check_sources(root, data, documents):
+    data["investigation_sources"] = [doc for doc in documents.values() if doc.get("discovered")]
+    for doc in data["investigation_sources"]:
+        current = evidence_broker.read_source(root, doc["relative_path"])
+        if current["snapshot_hash"] != doc["snapshot_hash"]:
+            raise TurnError("verification-source-changed")
+
+
 def investigate(store, root, batch_id, attempt, data, packet, findings, limit, progress):
-    """Only unresolved claims advance. Validate a complete turn before searching or dispatching."""
+    """Collect project evidence before B. Only unresolved claims need follow-up turns."""
     documents = packet["documents"]
     active = packet["items"]
     results = {}
     history = []
-    search = None
-    tried = set()
+    excluded = {doc.get("relative_path") for doc in documents.values()}
+    search = investigation.ProjectEvidence(root, excluded)
+    initial = []
+    search.collect(investigation.initial_queries(active.values(), documents, search.definitions),
+                   documents, initial)
+    check_sources(root, data, documents)
     previous = {}
     reconsider = []
     retried = False
@@ -217,8 +256,8 @@ def investigate(store, root, batch_id, attempt, data, packet, findings, limit, p
         context = {"round": step, "remaining": investigation.MAX_ROUNDS - step, "previous": previous}
         if reconsider:
             context["reconsider"] = reconsider
-        if search is not None:
-            context["incomplete"] = bool(search.limited or search.skipped)
+        context["incomplete"] = bool(search.limited or search.skipped)
+        context["initial_lookup"] = step == 0
         turn = dict(packet, version="defect/v2", items=active, investigation=context)
         if len(canonical(turn)) > limit and step:
             history[-1]["stop"] = "input-limit"
@@ -226,7 +265,8 @@ def investigate(store, root, batch_id, attempt, data, packet, findings, limit, p
         rows, receipt, identity = verify(store, batch_id, attempt, data, turn, limit, progress)
         if not isinstance(rows, dict) or rows.keys() != active.keys():
             raise TurnError("incomplete-defect-coverage")
-        record = {"round": step, "receipt": receipt, "judgments": rows, "searches": [],
+        record = {"round": step, "receipt": receipt, "judgments": rows, "searches": initial if step == 0 else [],
+                  "skipped": search.skipped, "limited": search.limited,
                   "anchors": {k: anchors[k] for k in active}}
         history.append(record)
         if reconsider:
@@ -242,7 +282,7 @@ def investigate(store, root, batch_id, attempt, data, packet, findings, limit, p
             answer, detail = diagnosis.split(row, candidate, documents)
             finding = findings[int(key)]
             claim_kind = data["claim_kinds"][finding["fingerprint"]]
-            outcome, reason = decide(answer, finding, documents, claim_kind)
+            outcome, reason = decide(answer, finding, documents, claim_kind, data["basis"][key])
             for new in detail["discoveries"]:
                 if new["type"] == "conditional":
                     validate(diagnosis.materialize(new, data)[2], documents)
@@ -271,40 +311,25 @@ def investigate(store, root, batch_id, attempt, data, packet, findings, limit, p
                 previous.pop(key, None)
         if not pending:
             if identity and "source_run" not in receipt and all(r["verdict"] == "contradicted" and not r["discoveries"] and not r["gaps"] for r in rows.values()):
-                reusable_turns[identity] = {"items": rows, "receipt": receipt}
+                reusable_turns[identity] = {"items": rows, "receipt": receipt,
+                                            "basis": {k: data["basis"][k] for k in rows}}
             record["stop"] = "resolved"
             break
         if step == investigation.MAX_ROUNDS:
             record["stop"] = "round-limit"
             break
-        if search is None:
-            excluded = {doc.get("relative_path") for doc in documents.values()}
-            search = investigation.ProjectEvidence(root, excluded)
         before = len(documents)
         fallback = []
         for candidate in pending.values():
             fallback.extend(investigation.fallback(candidate, documents, search.definitions))
         for requests in (planned, fallback):
-            for request in requests:
-                key = (request["kind"], request["symbol"])
-                if key in tried:
-                    continue
-                if len(tried) >= 16:
-                    search.limited = True
-                    break
-                tried.add(key)
-                refs = []
-                for doc in search.search(request):
-                    ref = f"project{len(documents)}"
-                    documents[ref] = doc
-                    refs.append(ref)
-                record["searches"].append(dict(request, documents=refs))
+            search.collect(requests, documents, record["searches"])
             if len(documents) > before:
                 break
         record.update(skipped=search.skipped, limited=search.limited)
         reconsider = conflicts
         if len(documents) == before:
-            stop = "no-more-matches" if tried else "no-identifier"
+            stop = "no-more-matches" if search.tried else "no-identifier"
             if search.limited:
                 stop = "search-limit"
             if conflicts and not retried:
@@ -317,11 +342,7 @@ def investigate(store, root, batch_id, attempt, data, packet, findings, limit, p
                 record["stop"] = "reasoning-conflict" if conflicts else stop
                 record["stopped"] = {k: "reasoning-conflict" if k in conflicts else stop for k in pending}
                 break
-        data["investigation_sources"] = [doc for doc in documents.values() if doc.get("discovered")]
-        for doc in data["investigation_sources"]:
-            current = evidence_broker.read_source(root, doc["relative_path"])
-            if current["snapshot_hash"] != doc["snapshot_hash"]:
-                raise TurnError("verification-source-changed")
+        check_sources(root, data, documents)
         active = pending
     data["investigation"] = history
     for key, queries in searches.items():
@@ -329,6 +350,56 @@ def investigate(store, root, batch_id, attempt, data, packet, findings, limit, p
             reusable_turns[anchors[key]] = {"queries": queries}
     data["investigation_cache"] = reusable_turns
     return results, history[-1]["receipt"], None
+
+
+def proof_gap(proof, row, candidate, documents, finding, verdict, mode, other):
+    # A sufficient standard proof does not need agreement on an auxiliary label.
+    gap = causal_check.reconcile(proof, row, candidate, documents)
+    kind = candidate.get("claim_kind")
+    if (proof_scope.eligible(finding, kind, row) and proof_scope.route(row, documents, mode)
+            and (gap or decide(row, finding, documents, kind)[0] != verdict)):
+        return (causal_check.reconcile(proof, row, dict(candidate, basis=mode), documents)
+                or proof_scope.check(row, proof, documents, mode, other))
+    return gap
+
+
+def adjudicate(store, batch_id, attempt, data, packet, slot, finding, limit, progress):
+    """One fresh pair on the same documents. Never permit recursive retry or cache reuse."""
+    item = packet["items"][slot]
+    documents = packet["documents"]
+    context = dict(run_id=data["run_id"], claim_kinds=data["claim_kinds"], adjudication=True)
+    turn = dict(packet, items={slot: item})
+    if data.get("verification_scope", {}).get("project"):
+        turn.update(version="defect/v2", investigation=dict(round=0, remaining=0, previous={},
+                    initial_lookup=False, incomplete=any(h["limited"] or h["skipped"] for h in data["investigation"])))
+    rows, receipt, _ = verify(store, batch_id, attempt, context, turn, limit, progress)
+    raw = rows[slot]
+    if "investigation" in turn:
+        investigation.requests_for(raw, item, documents)
+    elif "requests" in raw:
+        raise TurnError("invalid-defect-judgment")
+    row, detail = diagnosis.split(raw, item, documents)
+    for new in detail["discoveries"]:
+        validate(diagnosis.materialize(new, data)[2], documents)
+    mode = context["basis"][slot]
+    kind = item["claim_kind"]
+    decision = decide(row, finding, documents, kind, mode)
+    record = dict(receipt=receipt, judgment=raw, basis=mode, accepted=False)
+    candidate = dict(item, **causal_check.requirements(row, finding, kind))
+    if (not candidate["behavior"] or candidate["observed"] or detail["gaps"] or detail["discoveries"]
+            or decision[0] not in ("supported", "contradicted")
+            or (decision[0] == "supported" and not diagnosis.direct(raw))):
+        return record, None
+    blind = dict(packet, items={slot: candidate}, version=causal_check.POLICY)
+    proofs, audit, _ = verify(store, batch_id, attempt, context, blind, limit, progress)
+    proof = proofs[slot]
+    other = context["blind_basis"][slot]
+    gap = proof_gap(proof, row, candidate, documents, finding, decision[0], mode, other)
+    record.update(causal_receipt=audit, causal_proof=proof, blind_basis=other, accepted=not gap)
+    if gap:
+        record["reason"] = gap
+        return record, None
+    return record, (row, detail, decision, proof)
 
 
 def screen(store, root, batch_id, attempt, data, prepared, inputs, limit, progress):
@@ -349,6 +420,7 @@ def screen(store, root, batch_id, attempt, data, prepared, inputs, limit, progre
                 documents[f"peer{len(paths)}"] = {"kind": "artifact", "relative_path": path,
                     "snapshot_hash": source["snapshot_hash"], "text": peers[path]["artifact_model_view"]}
         items[str(index)] = {k: finding[k] for k in ("statement", "evidence", "category", "evidence_plane", "claim_status")}
+        items[str(index)]["claim_kind"] = data["claim_kinds"][finding["fingerprint"]]
         observation = origin.get("verification_observation")
         if observation:
             ref = f"observation{index}"
@@ -374,6 +446,7 @@ def screen(store, root, batch_id, attempt, data, prepared, inputs, limit, progre
     details = {}
     findings = list(review["findings"])
     seen = {}
+    parents = {}
     for slot, candidate in list(items.items()):
         if not (scope and scope.get("project")) and isinstance(raw_rows[slot], dict) and "requests" in raw_rows[slot]:
             raise TurnError("invalid-defect-judgment")
@@ -390,13 +463,16 @@ def screen(store, root, batch_id, attempt, data, prepared, inputs, limit, progre
             if key not in links:
                 links.append(key)
             if key in seen:
-                if new != seen[key]:
+                index, prior = seen[key]
+                if any(new[k] != prior[k] for k in new if k != "relation"):
                     raise TurnError("conflicting-recheck-finding")
+                parents[index][slot] = new["relation"]
                 continue
             if key in data["claim_kinds"]:
                 raise TurnError("duplicate-recheck-identity")
-            seen[key] = new
             index = str(len(findings))
+            seen[key] = (index, new)
+            parents[index] = {slot: new["relation"]}
             details[index] = {"recovered_from": findings[int(slot)]["fingerprint"],
                               "issue_type": new["type"], "relation": new["relation"],
                               "recommendation": new["recommendation"]}
@@ -414,23 +490,46 @@ def screen(store, root, batch_id, attempt, data, prepared, inputs, limit, progre
     for index, finding in enumerate(findings):
         slot = str(index)
         kind = data["claim_kinds"][finding["fingerprint"]]
-        decisions[slot] = decide(rows[slot], finding, documents, kind)
+        decisions[slot] = decide(rows[slot], finding, documents, kind, data["basis"].get(slot, "standard"))
         # A retired positive claim must not compete with its replacement in blind review.
         if slot in raw_rows and rows[slot]["verdict"] == "supported" and not diagnosis.direct(raw_rows[slot]):
             continue
         if decisions[slot][0] in ("supported", "contradicted", "other-target"):
             candidates[slot] = dict(items[slot], **causal_check.requirements(rows[slot], finding, kind))
+    recovery_links.bind(candidates, parents, findings)
+    proofs = {}
     audit = None
     initial = decisions.copy()
     if candidates:
         blind = dict(packet, version=causal_check.POLICY, items=candidates)
         proofs, audit, _ = verify(store, batch_id, attempt, data, blind, limit, progress)
-        if not isinstance(proofs, dict) or proofs.keys() != candidates.keys():
-            raise TurnError("incomplete-causal-coverage")
         for slot, candidate in candidates.items():
-            gap = causal_check.reconcile(proofs[slot], rows[slot], candidate, documents)
+            finding = findings[int(slot)]
+            gap = proof_gap(proofs[slot], rows[slot], candidate, documents, finding, initial[slot][0],
+                            data["basis"].get(slot, "standard"), data["blind_basis"][slot])
+            if slot in parents:
+                gap = recovery_links.apply(slot, parents[slot], findings, details, data["relation_check"][slot], gap)
             if gap:
                 decisions[slot] = "unresolved", gap
+    # Validate *all* first-pass proofs before any further dispatch. A recovered
+    # claim never competes in a second round against its own originating claim.
+    disputed = {}
+    for slot in raw_rows:
+        if (slot not in candidates or decisions[slot][0] != "unresolved"
+                or not proof_scope.conflicts(initial[slot][0], candidates[slot], proofs[slot])):
+            continue
+        record, replacement = adjudicate(store, batch_id, attempt, data, packet, slot,
+                                         findings[int(slot)], limit, progress)
+        disputed[slot] = record
+        if replacement:
+            record["previous"] = dict(judgment=raw_rows[slot], proof=proofs[slot], reason=decisions[slot][1])
+            rows[slot], details[slot], decisions[slot], proofs[slot] = replacement
+            initial[slot] = decisions[slot]
+            if decisions[slot][0] == "contradicted":
+                details[slot]["related_fingerprints"] = []
+            for child, links in parents.items():
+                if slot in links and all(disputed.get(k, {}).get("accepted") for k in links):
+                    details[child]["superseded"] = True
     checks = []
     for index, finding in enumerate(findings):
         row = rows[str(index)]
@@ -450,7 +549,8 @@ def screen(store, root, batch_id, attempt, data, prepared, inputs, limit, progre
         if str(index) in candidates:
             checks[-1]["causal_proof"] = proofs[str(index)]
         original = str(index) in raw_rows
-        if verdict != "supported" or (original and not diagnosis.direct(raw_rows[str(index)])):
+        if (checks[-1].get("separate_issue") or checks[-1].get("superseded") or verdict != "supported"
+                or (original and not diagnosis.direct({**row, **details[str(index)]}))):
             if original:
                 checks[-1]["history_only"] = True
             review["findings"].remove(finding)
@@ -465,20 +565,23 @@ def screen(store, root, batch_id, attempt, data, prepared, inputs, limit, progre
     diagnosis.finish_rechecks(checks)
     if len(checks) != len(review["findings"]):
         review["summary"] = f"前置核验后保留 {len(review['findings'])} 项发现。"
-    data["defect_checks"] = {"checks": checks, "receipt": receipt,
+    data["defect_checks"] = {"verification_policy": VERIFICATION_POLICY, "checks": checks, "receipt": receipt,
                              "sources": {k: {f: v for f, v in doc.items() if f != "text"}
                                          for k, doc in documents.items()}}
+    data["defect_checks"]["proof_basis"] = {"verification": data["basis"], "blind": data.get("blind_basis", {})}
+    if disputed:
+        data["defect_checks"]["adjudications"] = disputed
     if audit:
         data["defect_checks"]["causal_receipt"] = audit
     for cache_key, slots in data.get("cached_refutations", {}).items():
-        if any(decisions[k][0] != "contradicted" for k in slots):
+        if any(k in disputed or decisions[k][0] != "contradicted" for k in slots):
             # Shadow the old decision without changing the historical batch.
             data.setdefault("investigation_cache", {})[cache_key] = {"disputed": True}
             data["defect_checks"]["cache_disputed"] = True
     # Staged cache entries remain private until all their claims pass the blind check.
     for cache_key, entry in list(data.get("investigation_cache", {}).items()):
         if "items" in entry:
-            if not all(decisions[k][0] == "contradicted" for k in entry["items"]):
+            if not all(k not in disputed and decisions[k][0] == "contradicted" for k in entry["items"]):
                 del data["investigation_cache"][cache_key]
             else:
                 entry["audit"] = audit
@@ -488,6 +591,7 @@ def screen(store, root, batch_id, attempt, data, prepared, inputs, limit, progre
         data["defect_checks"]["history_lookup"] = {
             "version": scope["history_version"], "runtime_sha256": scope["runtime_hash"],
             "matched": len(scope["history"])}
-    if identity and "source_run" not in receipt and all(
+    if identity and not disputed and "source_run" not in receipt and all(
             c["outcome"] == "contradicted" and not c.get("gaps") and not c.get("discoveries") for c in checks):
-        data["defect_cache"] = (identity, {"receipt": receipt, "items": raw_rows, "audit": audit})
+        data["defect_cache"] = (identity, {"receipt": receipt, "items": raw_rows, "audit": audit,
+                                        "basis": dict(data["basis"])})

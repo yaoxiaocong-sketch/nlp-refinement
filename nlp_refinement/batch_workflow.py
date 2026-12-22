@@ -8,7 +8,7 @@ import sqlite3
 import tempfile
 import time
 
-from . import codex_exec, cross_review, defect_verification, premise_verification, rule_impact
+from . import codex_exec, cross_review, defect_verification, premise_verification, reviewer_evidence, rule_impact
 from .codex_exec import TurnError, canonical, decode, digest, safe_strings
 from .patch_proposal_adapter import ingest_patch_proposal, validate_assessment, validate_patch_proposal
 from .review_adapter import (
@@ -79,6 +79,7 @@ def handoff(store, root, item, role):
     if scope:
         data["verification_scope"] = scope
         if role != "reviewer" and scope.get("project"):
+            data["review_sources"] = store.phase_record(run_id, "review-sources") or []
             checks = store.phase_record(run_id, "defect-checks") or {}
             data["investigation_sources"] = [doc for doc in checks.get("sources", {}).values()
                                              if doc.get("discovered")]
@@ -209,6 +210,8 @@ def accept_member(store, role, data, result, thread, root):
     run_id = data["run_id"]
     if role == "reviewer":
         result, locations, origins = result
+        if data.get("review_sources"):
+            store.save_phase(run_id, "review-sources", data["review_sources"])
         if data.get("defect_checks"):
             store.save_phase(run_id, "defect-checks", data["defect_checks"])
         if data.get("defect_cache"):
@@ -422,6 +425,7 @@ def review_followup(store, root, batch_id, member, seed, attempt, char_limit, pr
 def dependencies_current(store, root, member, data):
     """A changed peer invalidates the pending owner's handoff, even on resume."""
     sources = list(data.get("verification_scope", {}).get("sources", []))
+    sources.extend(data.get("review_sources", []))
     sources.extend(data.get("investigation_sources", []))
     for entry in [*data.get("cross_checks", []), *data.get("validated_findings", [])]:
         sources.extend(entry.get("sources", entry.get("evidence_sources", [])))
@@ -537,6 +541,10 @@ def run_phase(store, root, batch_id, role, members, progress, *, char_limit=None
         detail = {"stage": "input-preflight"}
         facts.update(members=list(inputs), member_bindings=bindings, output_schema=packet["contract"]["output_schema"],
                      packet_version=packet["version"], instructions_sha256=digest(model_instructions.encode()))
+        if role == "reviewer":
+            lookup = reviewer_evidence.attach(root, inputs, packet, char_limit)
+            if lookup is not None:
+                facts["review_lookup"] = lookup
         wire = canonical(packet)
         prompt = wire.encode()
         facts.update(prompt_sha256=digest(prompt), prompt_bytes=len(prompt), prompt_chars=len(wire),
@@ -580,6 +588,11 @@ def run_phase(store, root, batch_id, role, members, progress, *, char_limit=None
             for run_id, row in rows.items():
                 detail = {"stage": "accept-member", "run_id": run_id}
                 prepared[run_id] = cross_review.ground_judgment(row, inputs[run_id], inputs, bindings)
+            stale = [m["child_run_id"] for m in members if inputs[m["child_run_id"]].get("review_sources")
+                     and not dependencies_current(store, root, m, inputs[m["child_run_id"]])]
+            if stale:
+                store.phase_event(batch_id, "phase-superseded", dict(facts, stale=stale), now())
+                return 0
             if any(origins for _, _, origins in prepared.values()):
                 detail = {"stage": "cross-file-review"}
                 stale = verify_relations(store, root, batch_id, attempt, prepared, inputs, members, char_limit, progress)

@@ -1,4 +1,5 @@
 """Bounded, read-only project searches for the foreground defect verifier."""
+from itertools import zip_longest
 import os
 from pathlib import Path
 import re
@@ -12,9 +13,12 @@ MAX_ROUNDS = 3
 MAX_FILES = 512
 MAX_BYTES = 8_000_000
 MAX_EXCERPTS = 16
+MAX_QUERIES = 16
 MAX_CHARS = 48_000
+MAX_EXCERPT_CHARS = 6500
 KINDS = ("producer", "callers", "contract", "tests")
-IDENTIFIER = re.compile(r"(?<![A-Za-z_0-9])[A-Za-z_][A-Za-z_0-9]{1,79}(?![A-Za-z_0-9])")
+IDENTIFIER_BODY = r"[A-Za-z_][A-Za-z_0-9]{1,79}"
+IDENTIFIER = re.compile(r"(?<![A-Za-z_0-9])" + IDENTIFIER_BODY + r"(?![A-Za-z_0-9])")
 DEFINITION = re.compile(r"\b(?:def|function|func|fn)\s+([A-Za-z_]\w*)\s*\(")
 RETURN_CALL = re.compile(r"\breturn\s+(?:await\s+)?(?:[A-Za-z_]\w*\.)*([A-Za-z_]\w*)\s*\(")
 SENSITIVE = re.compile(r"secret|credential|private[-_]?key|password|passwd|token|api[-_]?key|^env\b", re.I)
@@ -115,11 +119,26 @@ def fallback(candidate, documents, definitions):
             for name in dict.fromkeys(names) if IDENTIFIER.fullmatch(name)]
 
 
+def initial_queries(candidates, documents, definitions):
+    """Give each candidate a turn before spending the shared query budget."""
+    groups = []
+    for candidate in candidates:
+        text = candidate["evidence"] + " " + candidate["statement"]
+        flags = re.findall(r"(?<![\w-])--([A-Za-z][A-Za-z0-9_-]*)", text)
+        queries = [{"kind": "producer", "symbol": flag.replace("-", "_"),
+                    "question": "核对命令参数对应的处理分支和已有保护。"}
+                   for flag in flags if IDENTIFIER.fullmatch(flag.replace("-", "_"))]
+        groups.append(queries + fallback(candidate, documents, definitions))
+    for group in zip_longest(*groups):
+        yield from (request for request in group if request is not None)
+
+
 class ProjectEvidence:
     """Index eligible text once per investigation. Only matching excerpts leave the root."""
 
     def __init__(self, root, excluded):
         self.files = []
+        self.tried = set()
         self.definitions = set()
         self.limited = False
         self.skipped = 0
@@ -161,6 +180,26 @@ class ProjectEvidence:
                 if kind == "source":
                     self.definitions.update(DEFINITION.findall(source["text"]))
 
+    def bounded_requests(self, requests):
+        for request in requests:
+            key = (request["kind"], request["symbol"])
+            if key in self.tried:
+                continue
+            if len(self.tried) >= MAX_QUERIES:
+                self.limited = True
+                break
+            self.tried.add(key)
+            yield request
+
+    def collect(self, requests, documents, log):
+        for request in self.bounded_requests(requests):
+            refs = []
+            for doc in self.search(request):
+                ref = f"project{len(documents)}"
+                documents[ref] = doc
+                refs.append(ref)
+            log.append(dict(request, documents=refs))
+
     def search(self, request):
         symbol = request["symbol"]
         pattern = re.compile(r"\b" + re.escape(symbol) + r"\b")
@@ -183,14 +222,14 @@ class ProjectEvidence:
                     if not re.search(r"\b" + re.escape(symbol) + r"\s*\(", line):
                         continue
                 excerpt = "\n".join(lines[start:end])
-                if len(excerpt) > 6500:
+                if len(excerpt) > MAX_EXCERPT_CHARS:
                     excerpt = line
                     start, end = index, index + 1
                     location = (source["relative_path"], start, end)
                 last = end - 1
                 if location in self.seen:
                     continue
-                if len(excerpt) > 6500:
+                if len(excerpt) > MAX_EXCERPT_CHARS:
                     self.limited = True
                     continue
                 is_import = line.lstrip().startswith(("import ", "from "))
@@ -205,6 +244,9 @@ class ProjectEvidence:
         if len(hits) > 4:
             self.limited = True
         for _, location, doc in sorted(hits, key=lambda hit: hit[0])[:4]:
+            # Interleaved reviewer searches can have overlapping pending hits.
+            if location in self.seen:
+                continue
             if len(self.seen) >= MAX_EXCERPTS or self.chars + len(doc["text"]) > MAX_CHARS:
                 self.limited = True
                 continue

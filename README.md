@@ -1,6 +1,6 @@
 # NLP-refinement
 
-Run a human-only review from a terminal in the project to examine.
+Run a human-only review from the project root. New reviews search eligible project files and send matching excerpts to the model. Start only where that sharing is permitted.
 
 ```sh
 nlp-refinement-controller start
@@ -12,7 +12,7 @@ The same commands back the Codex Plugin Skill `$nlp-review-propose`. Invoking th
 
 The reviewer identifies candidates. Before accepting the review, the controller sends each file's remaining candidates to a fresh, tool-disabled defect verifier. This step receives the claims and evidence without proposed edits or severity ratings. The controller checks quote membership, proof requirements and current snapshots. Only supported findings owned by the NL file reach the proposer. An independent assessor then checks the committed draft and original premise. Execution permissions come from the invoking environment.
 
-### Candidate checks in 0.20.1
+### Candidate checks
 
 M0+E is the default. Only an accurate, supported claim about the reviewed file goes directly to independent verification. For other first-pass results, the verifier revisits the relevant instruction in the same response. It can report a new finding about the same problem, explain why no change is needed, or request specific evidence. A replacement has its own identity and must pass the evidence checks and independent verification. The original remains in the review history. A failed independent check does not reinstate an earlier candidate.
 
@@ -20,17 +20,15 @@ The CLI exposes these checks in `candidate_rechecks` and specific requests in `e
 
 ### Evidence for a new review
 
-By default the verifier uses the review snapshots and any existing cross-file observations. To authorize automatic project evidence lookup for a batch, run the following from the project root.
+Run `nlp-refinement-controller start`. New batches use a single M0+E workflow. Before the reviewer proposes candidates, the controller searches eligible project files using filenames and identifiers in the selected artifacts. It first matches project-relative paths or unique bare filenames against the eligible source and contract index. Use a quoted path for spaces or non-ASCII names. If indexing is incomplete, use an exact path such as `./reply.contract.md`. Named files up to 6,500 characters share the lookup budget with symbol matches. Larger files can still supply matching excerpts. The reviewer receives matching excerpts and explicitly supplied source and contract snapshots that fit the remaining packet budget. These references are shared within the reviewer packet. Automatic contract discovery requires a recognizable path such as `contracts/list-v3.md` or `list.contract.md`. Use `--verify-source contract:list-v3.md` for an otherwise unmarked contract. When the reviewer returns candidates, the controller collects matching project evidence before the verifier’s first turn. It uses identifiers and CLI options from the candidates to search source, callers, named contracts and tests. The first verification packet contains the original text and any matching excerpts. This lookup requires no preliminary model judgment. The older `--verify-project` flag remains accepted for compatibility.
 
-```sh
-nlp-refinement-controller start --verify-project
-```
+For A, eligible Python source can supply a unique top-level entry and up to two direct call edges. The controller parses syntax only. It follows same-module functions and explicit imports, including simple aliases, using the remaining search budget. It does not resolve an unbound callee by choosing a same-named function elsewhere. Dynamic dispatch, runtime overrides, missing modules and code outside parser limits can leave this path incomplete. Ordinary identifier matching remains available. A match does not establish that a protection runs.
 
-The tool-disabled verifier requests identifiers found in its input. The controller searches local source, named schemas and contracts, callers and tests for unresolved claims. It sends matching excerpts for up to three follow-up turns per artifact. Search uses identifier matches and surrounding lines, so partial results cannot establish that a branch is impossible. The controller never runs target code. Use this option only for projects whose excerpts may be sent to the model.
+If a claim remains unresolved, the verifier can request more evidence within the existing three follow-up turns per artifact. The first lookup and follow-up searches share the same limits. Independent verification uses the collected snapshots. The controller never runs target code. Empty or partial results cannot establish that a branch is impossible. Resume retains the scope saved with the batch.
 
 The fallback search follows named interfaces, direct calls in return statements and declared names such as `order_details_v2` when the reviewed rule identifies both the interface and version. These text matches are leads. A missing field alone cannot identify its producer. A conflicting judgment with cited evidence may be reconsidered once without new excerpts within the same three follow-up turns. This uses a fresh context and bypasses cached decisions. A corrected decision still requires the normal independent check. When the budget is exhausted, the unresolved claim remains visible.
 
-Each investigation covers at most 512 candidate files and 8 MB, 16 distinct queries and 16 excerpts totaling at most 48,000 characters. It skips hidden paths, links, common build and dependency trees, unreadable files and detected secrets. The review report lists queries, matched line ranges, evidence hashes, judgments and the stop reason. Status and report export use recorded results. Resume retains the batch's authorization and checks previously used files before advancing.
+The reviewer lookup and each verifier investigation have separate budgets. Each covers at most 512 candidate files and 8 MB, 16 distinct queries and 16 excerpts totaling at most 48,000 characters. It skips hidden paths, links, common build and dependency trees, unreadable files and detected secrets. The review report lists queries, matched line ranges, evidence hashes, judgments and the stop reason. Status and report export use recorded results. Resume retains the batch's authorization and checks previously used files before advancing.
 
 To supply additional evidence directly, name individual files when starting the batch. Each explicitly selected file is sent in full to the verifier for each file with candidates. Use only material suitable for the model.
 
@@ -97,9 +95,19 @@ codex plugin marketplace add https://github.com/yaoxiaocong-sketch/nlp-refinemen
 codex plugin add nlp-refinement-cli@nlp-refinement
 ```
 
-In a new Codex session, use `$nlp-refine-setup` to preview and confirm the pinned CLI installation. For a terminal-only installation, install `nlp-refinement-cli==0.20.1` from PyPI. Verify that `nlp-refinement-controller runtime-identity` reports version `0.20.1`, the intended executable and interface `nlp-refinement-batch-codex-exec/v1`.
+In a new Codex session, use `$nlp-refine-setup` to preview and confirm the pinned CLI installation. For a terminal-only installation, install `nlp-refinement-cli==0.21.0` from PyPI. Verify that `nlp-refinement-controller runtime-identity` reports version `0.21.0`, the intended executable and interface `nlp-refinement-batch-codex-exec/v1`.
 
 ```sh
 python3 -m unittest discover -s tests -v
 python3 scripts/validate_m0_contract.py
 ```
+
+### V12 verification and maintainer checks
+
+New reviews use V12 within M0+E. The controller resolves citations against the current snapshot. An independent check distinguishes related findings, separate issues and uncertain links. Only confirmed findings enter proposal generation. Existing batches retain their recorded scope.
+
+The commands above work in a public checkout. The following maintainer checks also require private V12 archives under `variants/astra-isolated-20261221/`. These data are excluded from the release. Run live checks only when sharing these isolated samples with the model is authorized.
+
+- `python3 scripts/verify_v12.py` runs local checks and offline replay. A change requiring live acceptance stops without launching models.
+- `python3 scripts/verify_v12.py --qualify` tests smaller inputs first and stops at the first miss. Acceptance still requires 44 conditions twice and all eight role tests.
+- `python3 scripts/verify_v12.py --live-full` collects the full distribution of model errors. Both live modes report available token counts.

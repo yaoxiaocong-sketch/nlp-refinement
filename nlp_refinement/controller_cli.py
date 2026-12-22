@@ -196,6 +196,7 @@ def prepare_cross_followup(store, root, project, args, resumable):
         if prepared["disposition"] != "BATCH_CREATED":
             return prepared
         batch = prepared["batch"]
+        evidence_broker.bind(store, batch, {"project": True, "sources": [], "receipt": None})
         item, = batch["items"]
         if item["snapshot_hash"] != member["snapshot_hash"]:
             raise ControllerInputError("CANDIDATE_SNAPSHOT_CHANGED")
@@ -407,11 +408,25 @@ def _batch_view(store, batch, write, listing_only):
     outcomes = Counter()
     evidence_requests = []
     rechecks = []
+    separate = []
     for member in summaries:
         verification = member.get("defect_checks", {})
         rounds = verification.get("investigation", [])
         for check in verification.get("checks", []):
             outcome = check["outcome"]
+            if check.get("superseded"):
+                outcomes["retired"] += 1
+                continue
+            if check.get("separate_issue"):
+                outcomes["separate"] += 1
+                separate.append({k: check[k] for k in ("candidate_fingerprint", "statement", "outcome")} |
+                                {"relative_path": member["relative_path"]})
+                continue
+            if check.get("pending_relations"):
+                pending.append(dict(relative_path=member["relative_path"], statement=check["statement"],
+                                    candidate_fingerprint=check["candidate_fingerprint"],
+                                    related_fingerprints=check["pending_relations"], need_type="verification",
+                                    fact_to_verify="核实回查候选与这项原始义务的关系。"))
             if check.get("history_only") and outcome == "supported":
                 outcome = "retired"
             outcomes[outcome] += 1
@@ -436,6 +451,8 @@ def _batch_view(store, batch, write, listing_only):
                                 "candidate_fingerprint": check["candidate_fingerprint"],
                                 **({"investigation_stop": check.get("investigation_stop", rounds[-1]["stop"])} if rounds else {}),
                                 "fact_to_verify": check["reason"]})
+    if separate:
+        row["separate_issues"] = separate
     if rechecks:
         row["candidate_rechecks"] = rechecks
     if evidence_requests:
@@ -456,9 +473,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-root", type=Path, default=default_controller_state_root())
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("runtime-identity", help="report the machine-readable controller interface without creating state")
-    start = commands.add_parser("start", help="create and drain a Batch for the invocation cwd")
+    start = commands.add_parser("start", help="Review the cwd with automatic project search. Matching excerpts go to the model.")
     start.add_argument("--verify-project", action="store_true",
-                       help="Authorize automatic read-only searches for relevant project source, contracts and tests")
+                       help="Compatibility option. Project search is enabled by default.")
     start.add_argument("--recheck", metavar="BATCH_ID", help="Recheck a saved cross-file candidate with new evidence")
     start.add_argument("--candidate", help="Select a pending candidate by its recorded fingerprint")
     start.add_argument("--evidence", type=Path, help="Explicit owner-local cross-observation/v1 receipt for this recheck")
@@ -533,9 +550,11 @@ def main(argv: list[str] | None = None) -> int:
                     raise ControllerInputError("RECHECK_BATCH_REQUIRED")
                 if (args.verify_history is None) != (args.verify_runtime is None):
                     raise ControllerInputError("HISTORY_VERSION_AND_RUNTIME_REQUIRED")
-                if args.verify_project or args.verify_source or args.verify_receipt or args.verify_runtime:
-                    if args.recheck:
+                if args.recheck:
+                    if args.verify_source or args.verify_receipt or args.verify_runtime:
                         raise ControllerInputError("USE_CROSS_OBSERVATION_FOR_RECHECK")
+                    prepared = prepare_cross_followup(store, root, project_key(identity), args, candidates)
+                else:
                     selection = evidence_broker.select(root, args.verify_source, args.verify_receipt)
                     if args.verify_runtime:
                         runtime = args.verify_runtime
@@ -546,14 +565,11 @@ def main(argv: list[str] | None = None) -> int:
                         with runtime.open("rb") as stream:
                             selection["runtime_hash"] = hashlib.file_digest(stream, "sha256").hexdigest()
                         selection["history_version"] = args.verify_history
-                    selection["project"] = args.verify_project
+                    selection["project"] = True
                     with store.phase_transaction():
                         prepared = _create_batch(store, root)
                         if prepared["disposition"] == "BATCH_CREATED":
                             evidence_broker.bind(store, prepared["batch"], selection)
-                else:
-                    prepared = (prepare_cross_followup(store, root, project_key(identity), args, candidates)
-                                if args.recheck else _create_batch(store, root))
                 if prepared["disposition"] != "BATCH_CREATED":
                     _output(prepared)
                     return 0

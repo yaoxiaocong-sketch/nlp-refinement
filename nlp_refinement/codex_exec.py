@@ -70,7 +70,7 @@ class Final:
 
 # Observed turn/start character limit in Codex CLI 0.174.0.
 INPUT_CHAR_LIMIT = 1_048_576
-MODEL = "gpt-6.2-sol"
+MODEL = "gpt-6.3-astra"
 
 
 def role_instructions(role):
@@ -135,7 +135,8 @@ def execute(prompt, *, instructions=None, output_schema=None):
         output = Path(tmp, "result")
         command = [os.path.realpath(exe), "--no-daemon", "exec", "--ignore-user-config",
                    "--ephemeral", "--skip-git-repo-check", "-C", tmp, "-s", "read-only", "-m", MODEL]
-        for setting in ('model_reasoning_effort="low"', 'project_doc_max_bytes=0',
+        for setting in ('model_reasoning_effort="medium"', 'service_tier="priority"',
+                        'project_doc_max_bytes=0',
                         'skills.include_instructions=false', 'skills.bundled.enabled=false',
                         'agents.enabled=false', 'web_search="disabled"', 'mcp_servers={}',
                         'model_instructions_file=' + json.dumps(str(instructions_file))):
@@ -181,10 +182,13 @@ def _notice_kind(event):
         return "error"
     if event.keys() == {"type", "item"} and event["type"] == "item.completed":
         item = event["item"]
-        if (isinstance(item, dict) and item.keys() == {"id", "type", "message"}
-                and item["type"] == "error" and isinstance(item["id"], str) and item["id"]
-                and isinstance(item["message"], str)):
-            return "item.error"
+        if (isinstance(item, dict) and item.get("type") == "error"
+                and isinstance(item.get("id"), str) and item["id"]
+                and isinstance(item.get("message"), str)):
+            if item.keys() == {"id", "type", "message"}:
+                return "item.error"
+            if item.keys() == {"id", "type", "message", "severity"} and item["severity"] == "warning":
+                return "item.warning"
     return None
 
 
@@ -226,11 +230,85 @@ def _routing_failure(event):
     return None
 
 
+# Diagnostic vocabulary only. Never use these labels to authorize an event.
+_EVENT_LABELS = ("thread.started", "turn.started", "turn.completed", "turn.failed",
+                 "item.started", "item.updated", "item.completed", "error")
+_ITEM_LABELS = ("reasoning", "agent_message", "error", "command_execution", "file_change",
+                "mcp_tool_call", "collab_tool_call", "web_search", "todo_list", "plan",
+                "tool_call", "dynamic_tool_call", "image_generation", "context_compaction",
+                "user_message", "entered_review_mode", "exited_review_mode")
+
+
+def _shape(value, labels, fields):
+    # Unknown keys and type strings can themselves contain private data.
+    if not isinstance(value, dict):
+        return {"shape": type(value).__name__}
+    kind = value.get("type")
+    known = {key: type(value[key]).__name__ for key in fields if key in value}
+    return {"shape": "dict", "type": kind if kind in labels else "unknown",
+            "fields": known, "unknown_fields": len(value) - len(known)}
+
+
+def _tail_summary(lines, output, prior_final):
+    """Observe remaining records after rejection. Never authorize or retain payloads."""
+    result = dict(records=0, malformed=0, finals=0, completed=False, failed=False,
+                  tool_seen=False, output_exists=output.is_file(), final_matches=None)
+    final = prior_final
+    for line in lines:
+        result["records"] += 1
+        try:
+            event = decode(line)
+            if not isinstance(event, dict):
+                raise ValueError
+            kind = event.get("type")
+            if kind == "turn.completed":
+                result["completed"] = True
+            elif kind == "turn.failed":
+                result["failed"] = True
+            elif kind in ("item.started", "item.updated", "item.completed"):
+                item = event.get("item")
+                if not isinstance(item, dict):
+                    raise ValueError
+                name = item.get("type")
+                if name in ("command_execution", "file_change", "mcp_tool_call", "collab_tool_call",
+                            "web_search", "tool_call", "dynamic_tool_call", "image_generation"):
+                    result["tool_seen"] = True
+                if name == "agent_message" and kind == "item.completed":
+                    result["finals"] += 1
+                    if not isinstance(item.get("text"), str):
+                        raise ValueError
+                    final = item["text"].encode()
+        except (ValueError, RecursionError):
+            result["malformed"] += 1
+    if final is not None and result["finals"] + int(prior_final is not None) == 1 and result["output_exists"]:
+        try:
+            result["final_matches"] = output.read_bytes() in (final, final + b"\n")
+        except OSError:
+            pass
+    return result
+
+
 def _read_final(stdout, output, executable, notices):
     thread = final = None
     started = completed = False
     reconnect_count = 0
-    for line in stdout.splitlines():
+
+    def unexpected(code="unexpected-codex-event"):
+        detail = {"index": index, "reconnect_count": reconnect_count,
+                  "turn_started": started, "turn_completed": completed, "final_seen": final is not None,
+                  "event": _shape(event, _EVENT_LABELS, ("type", "item", "message", "thread_id", "error"))}
+        if isinstance(event, dict) and "item" in event:
+            detail["item"] = _shape(event["item"], _ITEM_LABELS, (
+                "type", "id", "message", "text", "status", "command", "exit_code", "aggregated_output",
+                "changes", "server", "tool", "arguments", "result", "error", "query", "items", "phase",
+                "severity"))
+            item = event["item"]
+            if isinstance(item, dict) and "severity" in item:
+                detail["item"]["severity"] = "warning" if item["severity"] == "warning" else "unknown"
+        return TurnError(code, rejected_event=detail, exit_code=0, tail=_tail_summary(lines, output, final))
+
+    lines = iter(stdout.splitlines())
+    for index, line in enumerate(lines, 1):
         try:
             event = decode(line)
         except TurnError:
@@ -238,25 +316,25 @@ def _read_final(stdout, output, executable, notices):
         except (ValueError, RecursionError) as error:
             raise TurnError("invalid-codex-event") from error
         if not isinstance(event, dict):
-            raise TurnError("unexpected-codex-event")
+            raise unexpected()
         if _context_limit(event):
             raise TurnError("model-context-limit")
         kind = event.get("type")
         notice = _notice_kind(event)
         if notice:
             if not started or completed:
-                raise TurnError("unexpected-codex-event")
+                raise unexpected()
             notices[notice] += 1
             # Retain the existing reconnect metric. Wording never decides acceptance.
             if notice == "error" and event["message"].startswith("Reconnecting... "):
                 reconnect_count += 1
         elif kind == "thread.started":
             if thread is not None or not isinstance(event.get("thread_id"), str) or not event["thread_id"]:
-                raise TurnError("unexpected-codex-event")
+                raise unexpected()
             thread = event["thread_id"]
         elif kind == "turn.started":
             if thread is None or started:
-                raise TurnError("unexpected-codex-event")
+                raise unexpected()
             started = True
         elif kind == "turn.failed":
             reason = _routing_failure(event)
@@ -269,16 +347,16 @@ def _read_final(stdout, output, executable, notices):
             completed = True
         elif kind in ("item.started", "item.updated", "item.completed"):
             if not started or completed:
-                raise TurnError("unexpected-codex-event")
+                raise unexpected()
             item = event.get("item")
             if not isinstance(item, dict) or item.get("type") not in ("reasoning", "agent_message"):
-                raise TurnError("unexpected-codex-tool-event")
+                raise unexpected("unexpected-codex-tool-event")
             if kind == "item.completed" and item["type"] == "agent_message":
                 if final is not None or not isinstance(item.get("text"), str):
                     raise TurnError("incomplete-codex-turn")
                 final = item["text"].encode()
         else:
-            raise TurnError("unexpected-codex-event")
+            raise unexpected()
     if not completed or not output.is_file():
         raise TurnError("incomplete-codex-turn")
     raw = output.read_bytes()

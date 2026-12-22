@@ -32,6 +32,13 @@ def admissible(stage, doc, needs, blocked):
         kind += "/" + doc["field"]
     if stage == "expectation" and needs["contract"]:
         return kind == "contract"
+    if not needs["observed"]:
+        if (needs.get("basis") == "rule-refuted" and blocked
+                and stage == "consequence" and kind == "artifact"):
+            return True
+        if (needs.get("basis") == "rule-conditional" and not blocked
+                and stage == "trigger" and kind in {"artifact", "contract"}):
+            return True
     if stage == "trigger":
         if needs["observed"] and not blocked:
             return kind == "owner-observation/observed_input"
@@ -58,8 +65,6 @@ def reconcile(proof, row, needs, documents):
         state = link["state"]
         ref, quote = link["document"], link["quote"]
         if textual and state == "holds":
-            if stage == "expectation" and ref != "target":
-                return "文本复核需直接引用目标原文。"
             if stage == "consequence" and not ref and not quote:
                 # The expectation link anchors this independently reasoned consequence.
                 states[stage] = state
@@ -73,6 +78,8 @@ def reconcile(proof, row, needs, documents):
         if "observation_id" in doc:
             observed.add(doc["observation_id"])
         states[stage] = state if admissible(stage, doc, needs, state == "blocked") else "unknown"
+    if textual and states["expectation"] == "holds" and proof["expectation"]["document"] != "target":
+        return "文本复核需直接引用目标原文。"
     observed.update(documents[c["document"]]["observation_id"] for c in row["citations"]
                     if "observation_id" in documents[c["document"]])
     if len(observed) > 1:

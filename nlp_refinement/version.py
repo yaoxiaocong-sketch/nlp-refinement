@@ -1,3 +1,3 @@
 """Single release version shared by all public command entrypoints."""
 
-CLI_VERSION = "0.20.1"
+CLI_VERSION = "0.21.0"

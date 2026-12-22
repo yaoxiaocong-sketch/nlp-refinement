@@ -86,6 +86,8 @@ def render(batch, role, summaries):
         if role == "review":
             if item.get("defect_checks"):
                 verification = item["defect_checks"]
+                if verification.get("verification_policy"):
+                    sections.append("候选核验流程 · " + verification["verification_policy"])
                 rounds = verification.get("investigation", [])
                 if rounds:
                     stops = {"resolved": "本轮已得出结论", "no-more-matches": "授权范围内未找到更多匹配",
@@ -107,7 +109,24 @@ def render(batch, role, summaries):
                     sections.append("独立复核未确认历史反证。该缓存已停用，后续审查将重新判断。")
                 labels = {"supported": "通过前置核验", "unresolved": "待核实", "contradicted": "已排除",
                           "improvement": "可选改进", "other-target": "其他模块负责"}
-                for candidate in verification["checks"]:
+                for index, candidate in enumerate(verification["checks"]):
+                    extra = verification.get("adjudications", {}).get(str(index))
+                    if extra:
+                        sections.append("独立裁决已确认" if extra["accepted"] else "独立裁决未能消解分歧")
+                    if candidate.get("superseded"):
+                        sections.extend(["裁决前的回查记录（仅留档）", block(candidate["statement"])])
+                        continue
+                    relations = candidate.get("relation_checks", {})
+                    if candidate.get("relation_check"):
+                        relations = {candidate["recovered_from"]: candidate["relation_check"]}
+                    for parent, link in relations.items():
+                        label = {"same": "同一义务", "necessary": "必要前提", "separate": "独立事项",
+                                 "uncertain": "关联待核实"}[link["decision"]]
+                        sections.extend(["回查关联 · " + label, block(parent), block(link["test"])])
+                    if candidate.get("separate_issue"):
+                        sections.extend(["独立事项（不计入本项发现或提案）", block(candidate["statement"]),
+                                         block(candidate["reason"])])
+                        continue
                     recovered = "recovered_from" in candidate
                     if candidate.get("recheck_status"):
                         sections.extend([diagnosis.LABELS[candidate["recheck_status"]],

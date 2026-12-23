@@ -4,7 +4,7 @@ import unittest
 
 from nlp_refinement.codex_exec import TurnError
 from nlp_refinement.defect_verification import decide
-from nlp_refinement import rule_impact
+from nlp_refinement import causal_check, rule_impact
 
 
 class DefectAdmissionTests(unittest.TestCase):
@@ -54,6 +54,23 @@ class DefectAdmissionTests(unittest.TestCase):
         self.documents["api"] = {"kind": "contract", "text": "Include all reports"}
         self.row["citations"].append({"document": "api", "quote": "Include all reports", "use": "expectation"})
         self.assertEqual(decide(self.row, self.finding, self.documents, "contractual")[0], "supported")
+
+    def test_contract_role_must_be_bound_independently_in_b_and_c(self):
+        self.row.update(kind="contractual", reachability="not-applicable")
+        self.documents["api"] = {"kind": "contract", "text": "Include all reports"}
+        contract = dict(document="api", quote="Include all reports")
+        self.row["citations"].append(dict(contract, use="consequence"))
+        self.assertEqual(decide(self.row, self.finding, self.documents, "contractual")[0], "unresolved")
+        self.row["citations"].append(dict(contract, use="expectation"))
+        self.assertEqual(decide(self.row, self.finding, self.documents, "contractual")[0], "supported")
+        needs = causal_check.requirements(self.row, self.finding, "contractual")
+        proof = {stage: dict(condition=stage, state="not-applicable", document="", quote="", reason="static")
+                 for stage in causal_check.STAGES}
+        for stage in ("expectation", "consequence"):
+            proof[stage].update(state="holds", document="target", quote="first report")
+        self.assertIsNotNone(causal_check.reconcile(proof, self.row, needs, self.documents))
+        proof["expectation"].update(contract)
+        self.assertIsNone(causal_check.reconcile(proof, self.row, needs, self.documents))
 
     def test_observed_incident_requires_outcome_from_corresponding_run(self):
         self.documents["src"] = {"kind": "source", "text": "return reports"}

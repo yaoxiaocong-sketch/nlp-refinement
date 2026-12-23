@@ -47,20 +47,33 @@ def symbols(text):
     return set(IDENTIFIER.findall(text))
 
 
-def requests_for(row, candidate, documents):
-    requests = row.get("requests")
-    if not isinstance(requests, list) or len(requests) > 4:
-        raise TurnError("invalid-investigation-request")
+def request_symbols(candidate, documents):
     names = symbols(candidate["statement"] + " " + candidate["evidence"])
     for document in documents.values():
         names.update(symbols(document["text"]))
-    for request in requests:
-        if (not isinstance(request, dict) or set(request) != {"kind", "symbol", "question"}
-                or request["kind"] not in KINDS or not isinstance(request["symbol"], str)
-                or not IDENTIFIER.fullmatch(request["symbol"]) or request["symbol"] not in names
-                or not isinstance(request["question"], str) or not request["question"].strip()
-                or len(request["question"]) > 500):
-            raise TurnError("invalid-investigation-request")
+    return names
+
+
+def requests_for(row, candidate, documents):
+    requests = row.get("requests")
+    if not isinstance(requests, list) or len(requests) > 4:
+        raise TurnError("invalid-investigation-request", request_error="array-or-limit")
+    names = request_symbols(candidate, documents)
+    for index, request in enumerate(requests):
+        if not isinstance(request, dict) or set(request) != {"kind", "symbol", "question"}:
+            reason = "fields"
+        elif request["kind"] not in KINDS:
+            reason = "kind"
+        elif not isinstance(request["symbol"], str) or not IDENTIFIER.fullmatch(request["symbol"]):
+            reason = "symbol-format"
+        elif request["symbol"] not in names:
+            reason = "symbol-unbound"
+        elif (not isinstance(request["question"], str) or not request["question"].strip()
+              or len(request["question"]) > 500):
+            reason = "question"
+        else:
+            continue
+        raise TurnError("invalid-investigation-request", request_error=reason, request_index=index)
     return requests
 
 
@@ -119,15 +132,77 @@ def fallback(candidate, documents, definitions):
             for name in dict.fromkeys(names) if IDENTIFIER.fullmatch(name)]
 
 
+OPTION = re.compile(r"(?<![\w-])--([A-Za-z][A-Za-z0-9_-]*)(?![\w-])", re.ASCII)
+
+
+def options(text):
+    return {name.replace("-", "_"): "--" + name for name in OPTION.findall(text)
+            if IDENTIFIER.fullmatch(name.replace("-", "_")) and not SENSITIVE.search(name)}
+
+
+def name_rank(path, hint):
+    """Only rank already admitted files. Never open a path supplied by a model."""
+    if not hint:
+        return 2
+    if "/" in path and path in hint:
+        return 0
+    name = path.rsplit("/", 1)[-1]
+    if name in hint and re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(name) + r"(?![A-Za-z0-9_-])", hint):
+        return 1
+    return 2
+
+
+def option_hits(files, option, symbol, hint=""):
+    """Look across the whole eligible index before ranking declarations and consumers."""
+    literal = re.compile(r"(?<![\w-])" + re.escape(option) + r"(?![\w-])", re.ASCII)
+    field = re.compile(r"(?:\.|\[\s*['\"])" + re.escape(symbol) + r"\b")
+    matches = []
+    for kind, src in files:
+        if symbol not in src["text"] and option not in src["text"]:
+            continue
+        lines = src["text"].split("\n")
+        literals = {i for i, line in enumerate(lines) if literal.search(line)}
+        uses = [i for i, line in enumerate(lines) if field.search(line)]
+        if not literals and not uses:
+            continue
+        path = src["relative_path"]
+        rank = (kind == "test", name_rank(path, hint), not (literals and uses), not literals,
+                path.count("/"), path)
+        matches.append((rank, lines, sorted(literals), uses, kind, src))
+    for _, lines, literals, uses, kind, src in sorted(matches, key=lambda entry: entry[0]):
+        covered = set()
+        for indexes, after in ((literals, 7), (uses, 30)):
+            for index in indexes:
+                if index in covered:
+                    continue
+                start, end = max(0, index - 6), min(len(lines), index + after)
+                if len(lines) - end <= 12:
+                    end = len(lines)
+                if len("\n".join(lines[start:index + 1])) > MAX_EXCERPT_CHARS:
+                    start = index
+                while end > index + 1 and len("\n".join(lines[start:end])) > MAX_EXCERPT_CHARS:
+                    end -= 1
+                covered.update(range(start, end))
+                yield (src["relative_path"], start, end), dict(
+                    src, text="\n".join(lines[start:end]), kind=kind, discovered=True,
+                    first_line=start + 1, last_line=end)
+
+
 def initial_queries(candidates, documents, definitions):
     """Give each candidate a turn before spending the shared query budget."""
     groups = []
     for candidate in candidates:
-        text = candidate["evidence"] + " " + candidate["statement"]
-        flags = re.findall(r"(?<![\w-])--([A-Za-z][A-Za-z0-9_-]*)", text)
-        queries = [{"kind": "producer", "symbol": flag.replace("-", "_"),
-                    "question": "核对命令参数对应的处理分支和已有保护。"}
-                   for flag in flags if IDENTIFIER.fullmatch(flag.replace("-", "_"))]
+        text = candidate["statement"] + " " + candidate["evidence"]
+        queries = [dict(kind="producer", symbol=name, option=flag, hint=text,
+                        question="核对命令参数对应的处理分支和已有保护。")
+                   for name, flag in options(text).items()]
+        # A module need not mention its own filename. Keep file and symbol
+        # lookups independent so a later producer query can still find callers.
+        references = re.findall(r"(?<![\w./-])(?:\./)?((?:[\w.-]+/)*[A-Za-z_][\w-]*\.[A-Za-z]+)\b", text)
+        for name in dict.fromkeys(references):
+            if Path(name).suffix.lower() in EXTENSIONS["source"] and all(allowed(part) for part in name.split("/")):
+                queries.append(dict(kind="named-source", symbol=name, hint=text,
+                                    question="核对明确引用的实现。"))
         groups.append(queries + fallback(candidate, documents, definitions))
     for group in zip_longest(*groups):
         yield from (request for request in group if request is not None)
@@ -141,9 +216,12 @@ class ProjectEvidence:
         self.tried = set()
         self.definitions = set()
         self.limited = False
+        self.limits = set()
         self.skipped = 0
         self.seen = set()
         self.chars = 0
+        self.deferred = []
+        self.pending_hits = {}
         total = 0
         visited = 0
 
@@ -160,7 +238,7 @@ class ProjectEvidence:
                     continue
                 visited += 1
                 if visited > MAX_FILES:
-                    self.limited = True
+                    self.mark_limit("files")
                     return
                 try:
                     info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -169,7 +247,7 @@ class ProjectEvidence:
                         continue
                     total += info.st_size
                     if total > MAX_BYTES:
-                        self.limited = True
+                        self.mark_limit("bytes")
                         return
                     safe_strings(path)
                     source = read_source(root, path)
@@ -180,34 +258,111 @@ class ProjectEvidence:
                 if kind == "source":
                     self.definitions.update(DEFINITION.findall(source["text"]))
 
+    def mark_limit(self, reason):
+        self.limited = True
+        self.limits.add(reason)
+
     def bounded_requests(self, requests):
+        queued = set()
         for request in requests:
             key = (request["kind"], request["symbol"])
+            if key in self.pending_hits and key not in queued:
+                queued.add(key)
+                yield request
+                continue
             if key in self.tried:
                 continue
             if len(self.tried) >= MAX_QUERIES:
-                self.limited = True
-                break
+                self.mark_limit("queries")
+                continue
             self.tried.add(key)
             yield request
 
-    def collect(self, requests, documents, log):
-        for request in self.bounded_requests(requests):
-            refs = []
-            for doc in self.search(request):
-                ref = f"project{len(documents)}"
-                documents[ref] = doc
-                refs.append(ref)
-            log.append(dict(request, documents=refs))
+    def collect_initial(self, requests, documents, log):
+        """Leave one verifier request (up to four queries) room to follow new leads."""
+        unique = {}
+        for request in requests:
+            unique.setdefault((request["kind"], request["symbol"]), request)
+        plan = list(unique.values())
+        cutoff = MAX_QUERIES - MAX_QUERIES // 4
+        self.deferred = plan[cutoff:]
+        self.collect(plan[:cutoff], documents, log, initial=True)
 
-    def search(self, request):
+    def collect(self, requests, documents, log, *, initial=False):
+        selected = list(self.bounded_requests(requests))
+        entries = [dict({k: v for k, v in q.items() if k != "hint"}, documents=[]) for q in selected]
+        log.extend(entries)
+
+        def lookup(q):
+            saved = self.pending_hits.pop((q["kind"], q["symbol"]), None)
+            if saved:
+                return self.emit(saved)
+            return self.search(q, reserve=q if initial else None)
+
+        # Interleave high-contention lookups, leaving the normal small packet order intact.
+        if len(selected) * 4 > MAX_EXCERPTS or any("option" in q for q in selected):
+            groups = [lookup(q) for q in selected]
+            matches = ((i, doc) for group in zip_longest(*groups)
+                       for i, doc in enumerate(group) if doc is not None)
+        else:
+            matches = ((i, doc) for i, q in enumerate(selected) for doc in lookup(q))
+        for i, doc in matches:
+            ref = f"project{len(documents)}"
+            documents[ref] = doc
+            entries[i]["documents"].append(ref)
+
+    def search(self, request, *, reserve=None):
         symbol = request["symbol"]
+        hint = request.get("hint", request.get("question", ""))
+        if request["kind"] == "named-source":
+            # Only select pre-screened snapshots. Never resolve a supplied path.
+            hits = []
+            for kind, source in self.files:
+                path = source["relative_path"]
+                if kind != "source" or (path if "/" in symbol else Path(path).name) != symbol:
+                    continue
+                rank = name_rank(path, hint)
+                lines = source["text"].split("\n")
+                start = 0
+                while start < len(lines):
+                    end, size = start, -1
+                    while end < len(lines) and size + 1 + len(lines[end]) <= MAX_EXCERPT_CHARS:
+                        size += 1 + len(lines[end])
+                        end += 1
+                    if end == start:
+                        self.mark_limit("excerpt-size")
+                        start += 1
+                        continue
+                    if size > 0:
+                        key = (rank, path.count("/"), path, start != 0 and end != len(lines), start)
+                        hits.append((key, (path, start, end), dict(source, kind=kind, discovered=True,
+                                    text="\n".join(lines[start:end]), first_line=start+1, last_line=end)))
+                        if len(hits) > 5:
+                            hits.sort(key=lambda hit: hit[0])
+                            hits.pop()
+                    start = end
+            yield from self.emit(hits, reserve)
+            return
+        if request.get("option"):
+            hits = []
+            for location, doc in option_hits(self.files, request["option"], symbol, hint):
+                if len(doc["text"]) > MAX_EXCERPT_CHARS:
+                    self.mark_limit("excerpt-size")
+                elif not any(p == location[0] and a <= location[1] and b >= location[2]
+                             for p, a, b in self.seen):
+                    hits.append(((), location, doc))
+                if len(hits) > 4:
+                    break
+            if hits:
+                yield from self.emit(hits, reserve)
+                return
         pattern = re.compile(r"\b" + re.escape(symbol) + r"\b")
         preferred = {"contract": "contract", "tests": "test"}.get(request["kind"], "source")
         hits = []
         for kind, source in self.files:
             if symbol not in source["text"]:
                 continue
+            rank = name_rank(source["relative_path"], hint)
             lines = source["text"].split("\n")
             last = -1
             for index, line in enumerate(lines):
@@ -230,25 +385,34 @@ class ProjectEvidence:
                 if location in self.seen:
                     continue
                 if len(excerpt) > MAX_EXCERPT_CHARS:
-                    self.limited = True
+                    self.mark_limit("excerpt-size")
                     continue
                 is_import = line.lstrip().startswith(("import ", "from "))
-                hits.append(((kind != preferred, is_import), location, dict(source, text=excerpt, kind=kind,
+                hits.append(((kind != preferred, rank, is_import), location, dict(source, text=excerpt, kind=kind,
                              discovered=True, first_line=start + 1, last_line=end)))
-                if len(hits) >= 64:
-                    self.limited = True
-                    break
-            if len(hits) >= 64:
-                break
+                # Scan beyond noisy prefixes while retaining only the best bounded candidates.
+                if len(hits) > 5:
+                    hits.sort(key=lambda hit: hit[0])
+                    hits.pop()
+        yield from self.emit(hits, reserve)
+
+    def emit(self, hits, reserve=None):
         # Reserve room for subsequent caller/contract queries even for a frequently tested field.
         if len(hits) > 4:
-            self.limited = True
+            self.mark_limit("per-query")
         for _, location, doc in sorted(hits, key=lambda hit: hit[0])[:4]:
             # Interleaved reviewer searches can have overlapping pending hits.
             if location in self.seen:
                 continue
+            if reserve and (len(self.seen) >= MAX_EXCERPTS - MAX_EXCERPTS // 4
+                            or self.chars + len(doc["text"]) > MAX_CHARS - MAX_CHARS // 4):
+                key = (reserve["kind"], reserve["symbol"])
+                if key not in self.pending_hits:
+                    self.deferred.append(reserve)
+                self.pending_hits.setdefault(key, []).append(((), location, doc))
+                continue
             if len(self.seen) >= MAX_EXCERPTS or self.chars + len(doc["text"]) > MAX_CHARS:
-                self.limited = True
+                self.mark_limit("excerpts" if len(self.seen) >= MAX_EXCERPTS else "characters")
                 continue
             self.seen.add(location)
             self.chars += len(doc["text"])

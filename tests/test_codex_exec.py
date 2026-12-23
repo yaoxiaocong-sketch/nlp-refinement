@@ -20,6 +20,7 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(argv[argv.index("-m") + 1], "gpt-6.3-astra")
             self.assertIn('model_reasoning_effort="medium"', argv)
             self.assertIn('service_tier="priority"', argv)
+            self.assertIn("analytics.enabled=false", argv)
             self.assertIn("shell_tool", argv)
             self.assertEqual(argv[argv.index("-C") + 1], cwd)
             Path(argv[argv.index("-o") + 1]).write_bytes(output)

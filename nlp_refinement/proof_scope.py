@@ -23,9 +23,24 @@ def take(items, blind, data):
         data.setdefault("blind_basis" if blind else "basis", {})[key] = row.pop("basis")
 
 
+def allows_rule_basis(finding, kind):
+    return (kind == "conditional" and finding.get("claim_status") == "direct-static"
+            and finding.get("evidence_plane") == "static")
+
+
 def eligible(finding, kind, row):
-    return (kind == "conditional" and finding["claim_status"] == "direct-static"
-            and finding["evidence_plane"] == "static" and row["kind"] in ("conditional", "textual"))
+    return allows_rule_basis(finding, kind) and row["kind"] in ("conditional", "textual")
+
+
+def guidance(items):
+    # Derive eligibility solely from A's original metadata. Never disclose B's decision to C.
+    standard = [key for key, item in items.items() if item.get("claim_kind") == "conditional"
+                and not allows_rule_basis(item, item["claim_kind"])]
+    if not standard:
+        return ""
+    return ("\n控制器限定以下候选仅可使用 standard 证明范围：" + "、".join(standard)
+            + "。行为主张的触发条件须核对实际生产者，不能仅凭目标指令或假设确认可达。"
+              "无法证明时保留未知，不得改变主张。")
 
 
 def route(row, docs, mode):

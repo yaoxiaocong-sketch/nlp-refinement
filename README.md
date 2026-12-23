@@ -95,7 +95,7 @@ codex plugin marketplace add https://github.com/yaoxiaocong-sketch/nlp-refinemen
 codex plugin add nlp-refinement-cli@nlp-refinement
 ```
 
-In a new Codex session, use `$nlp-refine-setup` to preview and confirm the pinned CLI installation. For a terminal-only installation, install `nlp-refinement-cli==0.21.0` from PyPI. Verify that `nlp-refinement-controller runtime-identity` reports version `0.21.0`, the intended executable and interface `nlp-refinement-batch-codex-exec/v1`.
+In a new Codex session, use `$nlp-refine-setup` to preview and confirm the pinned CLI installation. For a terminal-only installation, install `nlp-refinement-cli==0.21.1` from PyPI. Verify that `nlp-refinement-controller runtime-identity` reports version `0.21.1`, the intended executable and interface `nlp-refinement-batch-codex-exec/v1`.
 
 ```sh
 python3 -m unittest discover -s tests -v
@@ -103,6 +103,8 @@ python3 scripts/validate_m0_contract.py
 ```
 
 ### V12 verification and maintainer checks
+
+`python3 scripts/lint_evidence.py` checks evidence retrieval and handoff offline using isolated fixtures and a simulated model transport. It checks named sources, contracts, counterevidence, budget limits, stale snapshots, and the actual packets delivered to each role. Required checks that fail, disappear or skip return a nonzero exit code. The M0 contract command runs the same lint in CI. Passing this lint establishes coverage of the fixtures only. Model recall and decision quality require separate live evaluation.
 
 New reviews use V12 within M0+E. The controller resolves citations against the current snapshot. An independent check distinguishes related findings, separate issues and uncertain links. Only confirmed findings enter proposal generation. Existing batches retain their recorded scope.
 

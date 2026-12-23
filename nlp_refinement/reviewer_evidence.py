@@ -63,7 +63,8 @@ def queries(text, definitions):
         base, _, suffix = name.rpartition("_")
         if base in symbols and suffix.lower() in versions:
             names.append(name)
-    names.extend(flag.replace("-", "_") for flag in re.findall(r"(?<![\w-])--([a-zA-Z][\w-]*)", text))
+    options = investigation.options(text)
+    names.extend(options)
     names.extend(sorted(symbols & definitions))
     names.extend(re.findall(r"[`'\"]([A-Za-z_]\w+)[`'\"]", text))
     names.extend(s for s in investigation.IDENTIFIER.findall(text)
@@ -71,7 +72,10 @@ def queries(text, definitions):
     names.extend(re.findall(r"(?<![A-Za-z0-9_])([A-Za-z_]\w*?)\s*(?==|\()", text, re.ASCII))
     for name in dict.fromkeys(names):
         if investigation.IDENTIFIER.fullmatch(name) and not investigation.SENSITIVE.search(name):
-            yield dict(kind="producer", symbol=name, question="核对原文所依赖的实现及契约。")
+            request = dict(kind="producer", symbol=name, question="核对原文所依赖的实现及契约。")
+            if name in options:
+                request.update(option=options[name], hint=text)
+            yield request
 
 
 def attach(root, inputs, packet, limit):

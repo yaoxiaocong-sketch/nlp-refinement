@@ -129,11 +129,38 @@ class Workflow(unittest.TestCase):
         self.assertEqual(view["defect_counts"], {"contradicted": 1})
         self.assertEqual(len({a[k]["thread"] for a in (audit, extra) for k in ("receipt", "causal_receipt")}), 4)
 
+    def test_both_verification_receipts_preserve_transport_counts(self):
+        turn = self.turn
+        def observed(prompt, **kwargs):
+            result = turn(prompt, **kwargs)
+            if json.loads(prompt)["role"] == "defect-verifier":
+                return codex_exec.Final(result.thread, result.output, reconnect_count=4,
+                                        transport_notices={"error": 4, "item.warning": 1})
+            return result
+        self.turn = observed
+        view = self.conflict("unknown")
+        checks = view["artifact_summaries"][0]["defect_checks"]
+        for key in ("receipt", "causal_receipt"):
+            self.assertEqual(checks[key]["reconnect_count"], 4)
+            self.assertEqual(checks[key]["transport_notices"], {"error": 4, "item.warning": 1})
+
     def test_unresolved_conflict_stays_pending(self):
         view = self.conflict("unknown")
         self.assertEqual(len(self.seen), 4)
         self.assertEqual(len(view["pending_verification"]), 1)
         self.assertEqual(view["report_roles"], ["review"])
+
+    def test_scope_metadata_survives_pending_and_matches_dispatch(self):
+        view = self.conflict("unknown")
+        check, = view["artifact_summaries"][0]["defect_checks"]["checks"]
+        self.assertEqual((check["claim_status"], check["evidence_plane"]), ("direct-static", "static"))
+        for status in ("direct-static", "inferred", "observed-runtime", "corroborated"):
+            for plane in ("static", "hybrid", "runtime"):
+                item = dict(claim_kind="conditional", claim_status=status, evidence_plane=plane)
+                allowed = proof_scope.eligible(item, "conditional", dict(kind="conditional"))
+                self.assertEqual(allowed, status == "direct-static" and plane == "static")
+                self.assertEqual(bool(proof_scope.guidance({"0": item})), not allowed)
+        self.assertFalse(proof_scope.guidance({"0": dict(claim_kind="textual")}))
 
     def test_observations_never_use_a_static_scope_exception(self):
         self.assertFalse(proof_scope.eligible(dict(claim_status="observed-runtime", evidence_plane="static"),

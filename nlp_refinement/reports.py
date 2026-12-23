@@ -93,8 +93,19 @@ def render(batch, role, summaries):
                     stops = {"resolved": "本轮已得出结论", "no-more-matches": "授权范围内未找到更多匹配",
                              "reasoning-conflict": "重新推理后裁决仍有矛盾",
                              "no-identifier": "缺少可定位的标识符", "round-limit": "达到补证轮次上限",
+                             "rechecked": "原候选含多个主张，回查发现单独复核",
+                             "ranked-subset": "部分查询仅取排名靠前的片段，未获得新证据",
                              "input-limit": "达到模型输入上限", "search-limit": "达到检索上限"}
                     sections.append("项目调查 · " + stops.get(rounds[-1]["stop"], rounds[-1]["stop"]))
+                    coverage = rounds[-1].get("coverage")
+                    if coverage:
+                        sections.append(f"已索引 {coverage['indexed_files']} 个文件，查询 {coverage['queries']} 次，"
+                                        f"取用 {coverage['excerpts']} 个片段，共 {coverage['characters']} 字符。")
+                        labels = {"files": "扫描文件数", "bytes": "扫描字节数", "queries": "查询数",
+                                  "excerpt-size": "单片段长度", "scan-hits": "单次匹配数",
+                                  "per-query": "单次取用片段数", "excerpts": "片段总数", "characters": "片段总长度"}
+                        if coverage["limits"]:
+                            sections.append("检索受限项 · " + "、".join(labels.get(k, k) for k in coverage["limits"]))
                     for turn in rounds:
                         if turn.get("reconsider"):
                             sections.append(f"调查第 {turn['round']} 轮 · 对矛盾裁决重新推理")

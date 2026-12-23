@@ -1,4 +1,6 @@
 """Drive one shared reviewer, proposer and assessor per batch, in that order."""
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 import json
 from pathlib import Path
 import re
@@ -483,6 +485,49 @@ def empty_packet(role, attempt):
     return packet, codex_exec.role_instructions(role)
 
 
+def verify_members(store, root, batch_id, attempt, inputs, prepared, char_limit, progress, detail):
+    """Independent file checks may overlap. Acceptance remains one root transaction."""
+    jobs = [key for key, (review, _, _) in prepared.items() if review["findings"]]
+    for key in prepared:
+        detail["run_id"] = key
+        require_pending_revision(store, inputs[key], "reviewer")
+    if not jobs:
+        return
+    if len(jobs) == 1:
+        key = jobs[0]
+        detail["run_id"] = key
+        defect_verification.screen(store, root, batch_id, attempt, inputs[key], prepared[key],
+                                   inputs, char_limit, progress)
+        return
+
+    lock = Lock()
+    failures = []
+
+    def notify(role):
+        with lock:
+            if failures:
+                raise TurnError("phase-cancelled")
+            progress(role)
+
+    def check(key):
+        with lock:
+            if failures:
+                return
+        try:
+            defect_verification.screen(store, root, batch_id, attempt, inputs[key], prepared[key],
+                                       inputs, char_limit, notify)
+        except Exception as error:
+            with lock:
+                if not failures:
+                    failures.append((key, error))
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        list(workers.map(check, jobs))
+    if failures:
+        detail["run_id"], error = failures[0]
+        raise error
+
+
 def run_phase(store, root, batch_id, role, members, progress, *, char_limit=None):
     attempt = secrets.token_hex(12)
     facts = {"role": role, "attempt": attempt, "members": []}
@@ -564,10 +609,7 @@ def run_phase(store, root, batch_id, role, members, progress, *, char_limit=None
         progress(role)
         final = codex_exec.execute(prompt, instructions=model_instructions, output_schema=schema)
         facts["output_sha256"] = digest(final.output)
-        if final.transport_notices:
-            facts["transport_notices"] = final.transport_notices
-        if final.reconnect_count:
-            facts["reconnect_count"] = final.reconnect_count
+        facts.update(final.transport_summary())
         if not isinstance(final.thread, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", final.thread):
             raise TurnError("invalid-thread-id")
         facts.update(thread=final.thread, codex_executable=final.executable)
@@ -599,11 +641,8 @@ def run_phase(store, root, batch_id, role, members, progress, *, char_limit=None
                 if stale:
                     store.phase_event(batch_id, "phase-superseded", dict(facts, stale=stale), now())
                     return 0
-            for run_id, result in prepared.items():
-                detail = {"stage": "defect-verification", "run_id": run_id}
-                require_pending_revision(store, inputs[run_id], role)
-                defect_verification.screen(store, root, batch_id, attempt, inputs[run_id], result,
-                                           inputs, char_limit, progress)
+            detail = {"stage": "defect-verification"}
+            verify_members(store, root, batch_id, attempt, inputs, prepared, char_limit, progress, detail)
             rows = prepared
         if role == "proposal-assessor":
             # Validate every provisional answer before any evidence leaves the root.

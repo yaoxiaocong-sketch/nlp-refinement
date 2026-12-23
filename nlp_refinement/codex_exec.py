@@ -67,6 +67,14 @@ class Final:
     reconnect_count: int = 0
     transport_notices: dict[str, int] = field(default_factory=dict)
 
+    def transport_summary(self):
+        summary = {}
+        if self.transport_notices:
+            summary["transport_notices"] = dict(self.transport_notices)
+        if self.reconnect_count:
+            summary["reconnect_count"] = self.reconnect_count
+        return summary
+
 
 # Observed turn/start character limit in Codex CLI 0.174.0.
 INPUT_CHAR_LIMIT = 1_048_576
@@ -136,7 +144,7 @@ def execute(prompt, *, instructions=None, output_schema=None):
         command = [os.path.realpath(exe), "--no-daemon", "exec", "--ignore-user-config",
                    "--ephemeral", "--skip-git-repo-check", "-C", tmp, "-s", "read-only", "-m", MODEL]
         for setting in ('model_reasoning_effort="medium"', 'service_tier="priority"',
-                        'project_doc_max_bytes=0',
+                        'analytics.enabled=false', 'project_doc_max_bytes=0',
                         'skills.include_instructions=false', 'skills.bundled.enabled=false',
                         'agents.enabled=false', 'web_search="disabled"', 'mcp_servers={}',
                         'model_instructions_file=' + json.dumps(str(instructions_file))):

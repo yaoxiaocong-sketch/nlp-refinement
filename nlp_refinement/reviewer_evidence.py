@@ -13,35 +13,12 @@ NOTICE = (
 )
 
 
-# Only compare tokens with paths already admitted by ProjectEvidence. Never open
-# a target-supplied path or resolve it through the filesystem.
-REFERENCE = re.compile(
-    r"""(?<![a-zA-Z0-9_./-])([`"'])([^`"'\r\n]{1,512})\1|"""
-    r"""(?<![A-Za-z0-9_./:\\-])((?:\./)?[A-Za-z0-9_-][A-Za-z0-9_./-]*\.[A-Za-z]+)"""
-    r"""(?![A-Za-z0-9_/\\-]|\.[A-Za-z0-9_])"""
-)
-
-
 def named_references(inputs, search):
-    paths, leaves = {}, {}
-    for kind, source in search.files:
-        if kind not in ('source', 'contract'):
-            continue
-        path = source['relative_path']
-        paths[path] = (kind, source)
-        leaf = path.rsplit('/', 1)[-1]
-        leaves[leaf] = path if leaf not in leaves else None
-    complete = not search.limited and not search.skipped
+    paths, resolve = investigation.named_index(search)
 
     def references(text):
-        for match in REFERENCE.finditer(text):
-            name = match[2] or match[3]
-            if '/' in name:
-                path = name.removeprefix('./')
-            else:
-                path = leaves.get(name) if complete else None
-            if path in paths:
-                yield dict(kind='filename', symbol=path)
+        for path in resolve(text):
+            yield dict(kind="filename", symbol=path)
 
     groups = [references(item['artifact_model_view']) for item in inputs.values()]
     requests = (q for group in zip_longest(*groups) for q in group if q)

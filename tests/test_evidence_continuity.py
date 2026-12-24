@@ -37,7 +37,7 @@ class OptionLookup(unittest.TestCase):
             for excluded in (set(), {"bin/run_tool.py"}):
                 search = inv.ProjectEvidence(root, excluded)
                 docs = {}
-                search.collect_initial(inv.initial_queries([candidate], docs, set()), docs, [])
+                search.collect_initial(inv.initial_queries([candidate], docs, search), docs, [])
                 self.assertNotIn("mirror/run_tool.py", [d["relative_path"] for d in docs.values()])
                 selected = [d for d in docs.values() if d["relative_path"] == "bin/run_tool.py"]
                 if excluded:
@@ -59,7 +59,7 @@ class OptionLookup(unittest.TestCase):
             search = inv.ProjectEvidence(root, set())
             docs, log = {}, []
             candidate = dict(statement="Check z.py --mode", evidence="")
-            search.collect_initial(inv.initial_queries([candidate], docs, set()), docs, log)
+            search.collect_initial(inv.initial_queries([candidate], docs, search), docs, log)
             self.assertEqual(docs["project0"]["relative_path"], "z.py")
             self.assertIn("run()", docs["project0"]["text"])
             self.assertNotIn("hint", log[0])
@@ -137,7 +137,7 @@ class OptionLookup(unittest.TestCase):
             search = inv.ProjectEvidence(root, set())
             docs = {}
             search.collect(inv.initial_queries([dict(statement="使用 --output-mode。", evidence="")],
-                                               docs, search.definitions), docs, [])
+                                               docs, search), docs, [])
             self.assertEqual({x["relative_path"] for x in docs.values()}, {"z.py"})
             self.assertEqual(len(docs), 2)
             self.assertTrue(any("validate(" in x["text"] for x in docs.values()))
@@ -150,7 +150,7 @@ class OptionLookup(unittest.TestCase):
                 (root / f"s{i}.ts").write_text("bind('--first')\n" + "\n" * 50 + "bind('--second')")
             search = inv.ProjectEvidence(root, set())
             docs = {}
-            search.collect(inv.initial_queries([dict(statement="--first --second", evidence="")], docs, set()),
+            search.collect(inv.initial_queries([dict(statement="--first --second", evidence="")], docs, search),
                            docs, [])
             self.assertEqual({x["text"].strip() for x in docs.values()}, {"bind('--first')", "bind('--second')"})
             self.assertEqual(search.limits, {"per-query", "excerpts"})
@@ -227,8 +227,8 @@ class ConcurrentChecks(unittest.TestCase):
     def test_worker_overlap_and_no_later_dispatch_after_rejection(self):
         import threading
         from nlp_refinement import batch_workflow as batch
-        jobs = {str(k): ({"findings": [k]}, {}, {}) for k in range(3)}
-        barrier = threading.Barrier(2)
+        jobs = {str(k): ({"findings": [k]}, {}, {}) for k in range(4)}
+        barrier = threading.Barrier(3)
         seen, events, detail = [], [], {}
         def screen(store, root, batch_id, attempt, data, prepared, inputs, limit, progress):
             seen.append(data)
@@ -236,7 +236,7 @@ class ConcurrentChecks(unittest.TestCase):
             barrier.wait(5)
             if data == "0":
                 raise codex_exec.TurnError("invalid-causal-quote")
-            # The second independent worker may finish, but cannot dispatch a new turn.
+            # Other independent workers may finish, but cannot dispatch a new turn.
             import time
             deadline = time.monotonic() + 5
             while "run_id" in detail and time.monotonic() < deadline:
@@ -245,9 +245,9 @@ class ConcurrentChecks(unittest.TestCase):
         with patch.object(batch, "require_pending_revision"), patch.object(dv, "screen", screen):
             with self.assertRaisesRegex(codex_exec.TurnError, "invalid-causal-quote"):
                 batch.verify_members(None, None, "", 1, {k:k for k in jobs}, jobs, 100, events.append, detail)
-        self.assertCountEqual(seen, ["0","1"])
+        self.assertCountEqual(seen, ["0","1","2"])
         self.assertEqual(detail["run_id"], "0")
-        self.assertEqual(events.count("defect-verifier"), 2)
+        self.assertEqual(events.count("defect-verifier"), 3)
 
     def test_unrelated_clues_cannot_hide_late_source(self):
         with tempfile.TemporaryDirectory() as folder:

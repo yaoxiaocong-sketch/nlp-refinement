@@ -115,7 +115,7 @@ class BatchTests(unittest.TestCase):
         else:
             self.assertIsInstance(p["response_shape"]["items"], list)
             source = self.guide_dir / f"{role}.md"
-            self.assertEqual(instructions.encode(), source.read_bytes())
+            self.assertEqual(instructions.encode(), source.read_bytes() + b"\n" + (self.guide_dir / "decision-responsibility.md").read_bytes())
             if role == "proposal-assessor":
                 template = p["response_shape"]["items"][0]["result"]
                 self.assertEqual(set(template), {"schema_version", "assessments"})
@@ -148,6 +148,21 @@ class BatchTests(unittest.TestCase):
             code = controller_cli.main(["--state-root", str(self.state), *args])
         self.assertEqual(code, expected, out.getvalue())
         return json.loads(out.getvalue().splitlines()[-1])
+
+    def test_brief_view_matches_full_view_without_restarting_review(self):
+        from nlp_refinement.presentation import compact
+        started = self.cli("--brief", "start", "--output", "tui-final")
+        batch = started["batch_id"]
+        calls = len(self.calls)
+        full = self.cli("status", batch)["batches"][0]
+        brief = self.cli("--brief", "status", batch)["batches"][0]
+        self.assertEqual(brief, compact(full))
+        self.assertEqual(started["artifact_summaries"], brief["artifact_summaries"])
+        self.assertEqual(started["review_counts"], full["review_counts"])
+        self.assertEqual(started["reports"], full["reports"])
+        self.assertNotIn("unified_diff", json.dumps(brief))
+        self.assertLess(len(json.dumps(brief)), len(json.dumps(full)))
+        self.assertEqual(len(self.calls), calls)
 
     def cli_with_notices(self, *args, change_events=None, expected=0):
         def process(argv, *, input, **kwargs):
@@ -1250,7 +1265,9 @@ class BatchTests(unittest.TestCase):
     def test_unreadable_guide_stops_before_dispatch_and_records_the_reason(self):
         resources = self.state.parent / "incomplete-package"
         resources.mkdir()
-        (resources / "defect-verifier.md").write_text(codex_exec.role_instructions("defect-verifier"))
+        packaged = codex_exec.resources.files("nlp_refinement.resources")
+        for name in ("decision-responsibility.md", "defect-verifier.md"):
+            (resources / name).write_bytes(packaged.joinpath(name).read_bytes())
         for index, role in enumerate(batch_workflow.ROLES):
             guide = resources / f"{role}.md"
             for i, content in enumerate((None, b" \n", b"\xff")):
@@ -1265,7 +1282,7 @@ class BatchTests(unittest.TestCase):
                     history = self.cli("status", failed["batch_id"])["batches"][0]
                     self.assertEqual(history["diagnostic"], f"{role}-guide-unavailable")
                     self.assertEqual(history["report_roles"], ["review", "proposal"][:index])
-            guide.write_text(codex_exec.role_instructions(role), encoding="utf-8")
+            guide.write_bytes(packaged.joinpath(role + ".md").read_bytes())
 
     def test_clean_review_only_exports_review_and_ignores_legacy_report_files(self):
         for artifact in self.root.rglob("AGENTS.md"):
@@ -1390,7 +1407,7 @@ class BatchTests(unittest.TestCase):
             if event["event_type"] == "phase-accepted":
                 accepted = event["payload"]
                 guide = Path(__file__).resolve().parents[1] / "nlp_refinement/resources" / (accepted["role"] + ".md")
-                self.assertEqual(accepted["instructions_sha256"], codex_exec.digest(guide.read_bytes()))
+                self.assertEqual(accepted["instructions_sha256"], codex_exec.digest(guide.read_bytes() + b"\n" + guide.with_name("decision-responsibility.md").read_bytes()))
         for ref, judgment in json.loads(outputs[0])["items"].items():
             for finding in judgment["findings"]:
                 self.assertNotIn("fingerprint", finding)
@@ -1598,7 +1615,7 @@ class BatchTests(unittest.TestCase):
         receipts = [e["payload"]["instructions_sha256"] for e in events if
                     e["event_type"] == "premise-check-final" or
                     (e["event_type"] == "phase-accepted" and e["payload"]["role"] == "proposal-assessor")]
-        self.assertEqual(receipts, [codex_exec.digest(guide.read_bytes())] * 2)
+        self.assertEqual(receipts, [codex_exec.digest(guide.read_bytes() + b"\n" + guide.with_name("decision-responsibility.md").read_bytes())] * 2)
 
     def verification_fixture(self, request, answer, *, question="需要核对哪个条件？"):
         original = self.turn

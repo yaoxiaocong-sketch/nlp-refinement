@@ -10,6 +10,19 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PluginPackagingTests(unittest.TestCase):
+    def test_setup_skill_passes_the_host_root_for_each_operation(self) -> None:
+        skill = (ROOT / ".agents/skills/nlp-refine-setup/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn('scripts/nlp_refinement_runtime_setup.py --plugin-root "<absolute Plugin root>"', skill)
+        for operation in ("--select-controller", "--apply"):
+            with self.subTest(operation=operation):
+                self.assertTrue(any(operation in paragraph and "--plugin-root" in paragraph
+                                    for paragraph in skill.split("\n\n")))
+
+    def test_review_skill_distinguishes_new_batch_and_recheck_receipts(self) -> None:
+        skill = (ROOT / ".agents/skills/nlp-review-propose/SKILL.md").read_text(encoding="utf-8")
+        self.assertRegex(skill, r"--verify-receipt ABSOLUTE_FILE[^.]*defect-observation/v1 or v2")
+        self.assertRegex(skill, r"--evidence ABSOLUTE_FILE[^.]*cross-observation/v1")
+
     def test_portable_and_codex_compatibility_manifests_share_one_skill_package(self) -> None:
         portable = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
         compatibility = json.loads((ROOT / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))

@@ -86,13 +86,14 @@ def role_instructions(role):
     if role not in {"reviewer", "defect-verifier", "proposer", "proposal-assessor"}:
         raise ValueError("unknown workflow role")
     try:
-        raw = resources.files("nlp_refinement.resources").joinpath(f"{role}.md").read_bytes()
-        guide = raw.decode("utf-8")
+        root = resources.files("nlp_refinement.resources")
+        guide = root.joinpath(f"{role}.md").read_bytes().decode("utf-8")
+        responsibility = root.joinpath("decision-responsibility.md").read_bytes().decode("utf-8")
     except (OSError, UnicodeError) as error:
         raise TurnError(f"{role}-guide-unavailable") from error
-    if not guide.strip():
+    if not guide.strip() or not responsibility.strip():
         raise TurnError(f"{role}-guide-unavailable")
-    return guide
+    return guide + "\n" + responsibility
 
 
 def reviewer_instructions():

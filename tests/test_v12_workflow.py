@@ -104,6 +104,43 @@ class Workflow(unittest.TestCase):
         self.assertEqual(view["review_counts"]["reviewed_files"], 0)
         self.assertEqual(self.calls, [("reviewer", 1)])
 
+    def scope_pair(self, final, missing=False):
+        self.prepare(kind="conditional")
+        (self.root / "logic.py").write_text("def accepts(value): return False")
+
+        def respond(blind, key, item, row):
+            if blind:
+                row["basis"] = "rule-conditional"
+                row["consequence"]["document"] = "extra0"
+                if missing:
+                    row["protection"]["state"] = "unknown"
+            else:
+                row.update(kind="conditional", reachability="reachable", target="nl",
+                           consequence="supported", verdict="supported", reason="指令与接口不相容", recheck=dict(quote="", result=""),
+                           basis="standard" if len(self.seen) == 1 else final,
+                           citations=[dict(anchor=anchor, count=1, use=use) for anchor, use in (
+                               ("d0L1", "expectation"), ("d0L1", "path"),
+                               ("d1L1", "trigger"), ("d1L1", "consequence"))])
+        self.modify = respond
+        return self.cli("start", "--verify-source", "source:logic.py")
+
+    def test_complete_scope_conflict_is_reconsidered_once(self):
+        view = self.scope_pair("rule-conditional")
+        self.assertEqual(self.seen, ["defect/v2", "causal-check/v1"] * 2)
+        self.assertEqual(view["defect_counts"], {"supported": 1})
+        audit = view["artifact_summaries"][0]["defect_checks"]["adjudications"]["0"]
+        self.assertTrue(audit["accepted"])
+
+    def test_persistent_scope_conflict_stays_unknown(self):
+        view = self.scope_pair("standard")
+        self.assertEqual(len(self.seen), 4)
+        self.assertEqual(view["defect_counts"], {"unresolved": 1})
+
+    def test_missing_protection_cannot_trigger_scope_arbitration(self):
+        view = self.scope_pair("rule-conditional", missing=True)
+        self.assertEqual(len(self.seen), 2)
+        self.assertEqual(view["defect_counts"], {"unresolved": 1})
+
     def conflict(self, final):
         self.prepare(kind="conditional")
         (self.root / "logic.py").write_text("def read(): return False")

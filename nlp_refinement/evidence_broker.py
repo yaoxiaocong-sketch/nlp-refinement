@@ -13,6 +13,10 @@ EXTENSIONS = {
     "requirement": {".md", ".txt"},
 }
 MAX_BYTES = 128_000
+DEFECT_V1 = "defect-observation/v1"
+DEFECT_V2 = "defect-observation/v2"
+CROSS_V1 = "cross-observation/v1"
+RECEIPT_TYPES = {"--verify-receipt": (DEFECT_V1, DEFECT_V2), "--evidence": (CROSS_V1,)}
 
 
 def read_source(root, path):
@@ -57,11 +61,11 @@ def select(root, selections, receipt_path):
         receipt = decode(raw)
         fields = {"schema", "target", "snapshot_hash", "source_snapshots", "version", "conditions",
                   "observed_input", "observed_result", "kind"}
-        if isinstance(receipt, dict) and receipt.get("schema") == "defect-observation/v2":
+        if isinstance(receipt, dict) and receipt.get("schema") == DEFECT_V2:
             fields.update({"run_id", "component", "runtime_sha256", "interface_result", "persisted_result"})
             if not re.fullmatch("[0-9a-f]{64}", str(receipt.get("runtime_sha256", ""))):
                 raise TurnError("invalid-runtime-digest")
-        elif not isinstance(receipt, dict) or receipt.get("schema") != "defect-observation/v1":
+        elif not isinstance(receipt, dict) or receipt.get("schema") != DEFECT_V1:
             raise TurnError("invalid-verification-receipt")
         if (set(receipt) != fields
                 or not all(isinstance(receipt[k], str) and receipt[k].strip() for k in fields - {"source_snapshots"})
@@ -78,7 +82,7 @@ def history(store, run_id, item, selection):
     found = {}
     for prior_id, scope in store.retained_observations(run_id):
         receipt = scope.get("receipt")
-        if not receipt or receipt["schema"] != "defect-observation/v2":
+        if not receipt or receipt["schema"] != DEFECT_V2:
             continue
         if (receipt["target"] != item["relative_path"] or receipt["snapshot_hash"] != item["snapshot_hash"]
                 or receipt["source_snapshots"] != sources or receipt["version"] != selection["history_version"]

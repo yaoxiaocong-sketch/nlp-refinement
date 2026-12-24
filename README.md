@@ -10,6 +10,10 @@ nlp-refinement-controller resume
 
 The same commands back the Codex Plugin Skill `$nlp-review-propose`. Invoking the Skill alone shows four actions: start a review, view progress or results, resume a review, or view restricted-file records. An explicit action runs directly. Status lists existing batches by ID, creation time and status. When several batches can resume, choose a listed batch in the Skill or run `nlp-refinement-controller resume BATCH_ID` in the terminal. A completed review with zero findings shows its counts. Human decisions concern final assessed proposals. Start reviews all AUTO assets from nl-artifact-policy/v1. Recognized assets over 1,000,000 bytes or outside strict UTF-8 are reported separately. The maintainer can inspect grouped restriction events across projects in the local ledger with `nlp-refinement capability-review status`.
 
+For interface instructions, distinguish choosing a valid input from forwarding a value supplied by someone else. When the controller safely rejects invalid input and returns an actionable result, the forwarding step need not duplicate its checks. When the caller must choose or construct a valid input, the instructions must provide enough information to do so.
+
+Use `nlp-refinement-controller --brief start` for compact findings and report links. The controller still runs all verification stages and writes the full reports.
+
 The reviewer identifies candidates. Before accepting the review, the controller sends each file's remaining candidates to a fresh, tool-disabled defect verifier. This step receives the claims and evidence without proposed edits or severity ratings. The controller checks quote membership, proof requirements and current snapshots. Only supported findings owned by the NL file reach the proposer. An independent assessor then checks the committed draft and original premise. Execution permissions come from the invoking environment.
 
 ### Candidate checks
@@ -95,7 +99,7 @@ codex plugin marketplace add https://github.com/yaoxiaocong-sketch/nlp-refinemen
 codex plugin add nlp-refinement-cli@nlp-refinement
 ```
 
-In a new Codex session, use `$nlp-refine-setup` to preview and confirm the pinned CLI installation. For a terminal-only installation, install `nlp-refinement-cli==0.21.1` from PyPI. Verify that `nlp-refinement-controller runtime-identity` reports version `0.21.1`, the intended executable and interface `nlp-refinement-batch-codex-exec/v1`.
+In a new Codex session, use `$nlp-refine-setup` to preview and confirm the pinned CLI installation. For a terminal-only installation, install `nlp-refinement-cli==0.22.0` from PyPI. Verify that `nlp-refinement-controller runtime-identity` reports version `0.22.0`, the intended executable and interface `nlp-refinement-batch-codex-exec/v1`.
 
 ```sh
 python3 -m unittest discover -s tests -v

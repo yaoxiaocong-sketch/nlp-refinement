@@ -188,9 +188,43 @@ def option_hits(files, option, symbol, hint=""):
                     first_line=start + 1, last_line=end)
 
 
-def initial_queries(candidates, documents, definitions):
+# Only compare tokens with paths already admitted by ProjectEvidence. Never open
+# a target-supplied path or resolve it through the filesystem.
+REFERENCE = re.compile(
+    r"""(?<![a-zA-Z0-9_./-])([`"'])([^`"'\r\n]{1,512})\1|"""
+    r"""(?<![A-Za-z0-9_./:\\-])((?:\./)?[A-Za-z0-9_-][A-Za-z0-9_./-]*\.[A-Za-z]+)"""
+    r"""(?![A-Za-z0-9_/\\-]|\.[A-Za-z0-9_])"""
+)
+
+
+def named_index(search):
+    paths, leaves = {}, {}
+    for kind, source in search.files:
+        if kind not in ('source', 'contract'):
+            continue
+        path = source['relative_path']
+        paths[path] = (kind, source)
+        leaf = path.rsplit('/', 1)[-1]
+        leaves[leaf] = path if leaf not in leaves else None
+    complete = not search.limited and not search.skipped
+
+    def references(text):
+        for match in REFERENCE.finditer(text):
+            name = match[2] or match[3]
+            if '/' in name:
+                path = name.removeprefix('./')
+            else:
+                path = leaves.get(name) if complete else None
+            if path in paths:
+                yield path
+
+    return paths, references
+
+
+def initial_queries(candidates, documents, search):
     """Give each candidate a turn before spending the shared query budget."""
     groups = []
+    paths, resolve = named_index(search)
     for candidate in candidates:
         text = candidate["statement"] + " " + candidate["evidence"]
         queries = [dict(kind="producer", symbol=name, option=flag, hint=text,
@@ -198,12 +232,12 @@ def initial_queries(candidates, documents, definitions):
                    for name, flag in options(text).items()]
         # A module need not mention its own filename. Keep file and symbol
         # lookups independent so a later producer query can still find callers.
-        references = re.findall(r"(?<![\w./-])(?:\./)?((?:[\w.-]+/)*[A-Za-z_][\w-]*\.[A-Za-z]+)\b", text)
-        for name in dict.fromkeys(references):
-            if Path(name).suffix.lower() in EXTENSIONS["source"] and all(allowed(part) for part in name.split("/")):
-                queries.append(dict(kind="named-source", symbol=name, hint=text,
-                                    question="核对明确引用的实现。"))
-        groups.append(queries + fallback(candidate, documents, definitions))
+        # The quoted action and the reference can be in separate sentences.
+        target = documents.get("target", {}).get("text", "")
+        for name in dict.fromkeys((*resolve(text), *resolve(target))):
+            queries.append(dict(kind="named-" + paths[name][0], symbol=name, hint=text,
+                                question="核对原文明示的来源及适用范围。"))
+        groups.append(queries + fallback(candidate, documents, search.definitions))
     for group in zip_longest(*groups):
         yield from (request for request in group if request is not None)
 
@@ -314,12 +348,12 @@ class ProjectEvidence:
     def search(self, request, *, reserve=None):
         symbol = request["symbol"]
         hint = request.get("hint", request.get("question", ""))
-        if request["kind"] == "named-source":
+        if request["kind"] in ("named-source", "named-contract"):
             # Only select pre-screened snapshots. Never resolve a supplied path.
             hits = []
             for kind, source in self.files:
                 path = source["relative_path"]
-                if kind != "source" or (path if "/" in symbol else Path(path).name) != symbol:
+                if request["kind"] != "named-" + kind or path != symbol:
                     continue
                 rank = name_rank(path, hint)
                 lines = source["text"].split("\n")

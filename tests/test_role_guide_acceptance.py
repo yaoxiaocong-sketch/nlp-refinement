@@ -153,7 +153,11 @@ class RoleGuideAcceptance(unittest.TestCase):
             with chdir(root), redirect_stdout(out), patch.object(codex_exec, "execute", wire_fixture(turn)):
                 code = controller_cli.main(args)
             view = json.loads(out.getvalue().splitlines()[-1])
-            self.assertEqual((code, view.get("workflow_status")), (0, "COMPLETE"), view.get("last_event", view))
+            if (code, view.get("workflow_status")) != (0, "COMPLETE"):
+                reason = view.get("diagnostic")
+                if reason in ("codex-process-timeout", "codex-workspace-routing-failed"):
+                    raise AssertionError(reason)
+                self.fail("role workflow incomplete")
             self.assertEqual(target.read_text(encoding="utf-8"), manual)
             member, = view["artifact_summaries"]
             finding, = member["findings"]

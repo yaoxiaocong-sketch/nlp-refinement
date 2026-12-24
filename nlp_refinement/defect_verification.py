@@ -262,7 +262,7 @@ def investigate(store, root, batch_id, attempt, data, packet, findings, limit, p
     excluded = {doc.get("relative_path") for doc in documents.values()}
     search = investigation.ProjectEvidence(root, excluded)
     initial = []
-    search.collect_initial(investigation.initial_queries(active.values(), documents, search.definitions),
+    search.collect_initial(investigation.initial_queries(active.values(), documents, search),
                            documents, initial)
     check_sources(root, data, documents)
     previous = {}
@@ -393,6 +393,18 @@ def proof_gap(proof, row, candidate, documents, finding, verdict, mode, other):
         return (causal_check.reconcile(proof, row, dict(candidate, basis=mode), documents)
                 or proof_scope.check(row, proof, documents, mode, other))
     return gap
+
+
+def scope_dispute(proof, row, candidate, documents, finding, mode, other):
+    """A complete static rule proof with conflicting scopes merits one fresh pair, never acceptance."""
+    rule = "rule-conditional"
+    if ({mode, other} != {"standard", rule} or candidate["observed"]
+            or not proof_scope.eligible(finding, candidate["claim_kind"], row)
+            or not proof_scope.route(row, documents, rule)
+            or any(link["state"] != "holds" for link in proof.values())):
+        return False
+    return (not causal_check.reconcile(proof, row, dict(candidate, basis=rule), documents)
+            and not proof_scope.evidence_gap(row, proof, documents, rule))
 
 
 def adjudicate(store, batch_id, attempt, data, packet, slot, finding, limit, progress):
@@ -581,9 +593,14 @@ def screen(store, root, batch_id, attempt, data, prepared, inputs, limit, progre
     # claim never competes in a second round against its own originating claim.
     disputed = {}
     for slot in raw_rows:
-        if (slot not in candidates or decisions[slot][0] != "unresolved"
-                or not proof_scope.conflicts(initial[slot][0], candidates[slot], proofs[slot])):
+        if slot not in candidates or decisions[slot][0] != "unresolved":
             continue
+        if not proof_scope.conflicts(initial[slot][0], candidates[slot], proofs[slot]):
+            if initial[slot][0] != "supported" or details[slot]["gaps"] or not scope_dispute(
+                    proofs[slot], rows[slot], candidates[slot], documents, findings[int(slot)],
+                    data["basis"][slot], data["blind_basis"][slot]):
+                continue
+            decisions[slot] = "unresolved", "两轮对证明范围的要求不一致，需区分规则本身的约束和实际运行时输入。"
         record, replacement = adjudicate(store, batch_id, attempt, data, packet, slot,
                                          findings[int(slot)], limit, progress)
         disputed[slot] = record

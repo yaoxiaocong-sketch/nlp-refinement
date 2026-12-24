@@ -58,6 +58,10 @@ def route(row, docs, mode):
 def check(row, proof, docs, mode, other):
     if mode != other:
         return "两轮证明范围不一致。"
+    return evidence_gap(row, proof, docs, mode)
+
+
+def evidence_gap(row, proof, docs, mode):
     if mode == "rule-refuted":
         link = proof["consequence"]
         if (link["document"] != "target" or link["state"] != "blocked" or not any(

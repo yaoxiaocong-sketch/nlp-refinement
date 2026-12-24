@@ -316,7 +316,8 @@ def validate_repository() -> list[str]:
 
 def main() -> int:
     from scripts.lint_evidence import check
-    errors = validate_repository() + check()
+    from scripts.lint_invocations import check as check_invocations
+    errors = validate_repository() + check() + check_invocations()
     print(json.dumps({"valid": not errors, "errors": errors}, ensure_ascii=False, indent=2))
     return 0 if not errors else 1
 

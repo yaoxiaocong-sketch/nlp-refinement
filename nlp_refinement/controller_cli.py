@@ -16,6 +16,7 @@ from typing import Any
 from nlp_refinement.batch_workflow import run_batch
 from nlp_refinement import evidence_broker, premise_verification
 from nlp_refinement.codex_exec import TurnError, canonical, decode, digest, safe_strings
+from nlp_refinement.presentation import compact
 from nlp_refinement.reports import report_roles, reports
 from nlp_refinement.artifact_inventory import scan_artifact_inventory
 from nlp_refinement.controller_lock import ControllerAlreadyRunning, exclusive
@@ -167,7 +168,7 @@ def prepare_cross_followup(store, root, project, args, resumable):
         receipt = decode(raw)
         safe_strings(receipt)
         fields = {"schema", "candidate_fingerprint", "batch_id", "conditions", "observed", "source_snapshots"}
-        if (not isinstance(receipt, dict) or set(receipt) != fields or receipt["schema"] != "cross-observation/v1"
+        if (not isinstance(receipt, dict) or set(receipt) != fields or receipt["schema"] != evidence_broker.CROSS_V1
                 or receipt["batch_id"] != original["batch_id"] or receipt["candidate_fingerprint"] != check["candidate_fingerprint"]
                 or not all(isinstance(receipt[k], str) and receipt[k].strip() for k in ("conditions", "observed"))):
             raise ControllerInputError("INVALID_EVIDENCE_RECEIPT")
@@ -471,6 +472,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="nlp-refinement-controller")
     parser.add_argument("--version", action="version", version=CLI_VERSION)
     parser.add_argument("--state-root", type=Path, default=default_controller_state_root())
+    parser.add_argument("--brief", action="store_true", help="Return compact findings and current report links")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("runtime-identity", help="report the machine-readable controller interface without creating state")
     start = commands.add_parser("start", help="Review the cwd with automatic project search. Matching excerpts go to the model.")
@@ -478,10 +480,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Compatibility option. Project search is enabled by default.")
     start.add_argument("--recheck", metavar="BATCH_ID", help="Recheck a saved cross-file candidate with new evidence")
     start.add_argument("--candidate", help="Select a pending candidate by its recorded fingerprint")
-    start.add_argument("--evidence", type=Path, help="Explicit owner-local cross-observation/v1 receipt for this recheck")
+    start.add_argument("--evidence", type=Path, help=f"Explicit owner-local {evidence_broker.CROSS_V1} receipt for this recheck")
     start.add_argument("--verify-source", action="append", default=[], metavar="KIND:PATH",
                        help="Allow an explicit project-relative source, contract, requirement or test for verification")
-    start.add_argument("--verify-receipt", type=Path, help="Absolute owner-local defect-observation/v1 or v2 file")
+    start.add_argument("--verify-receipt", type=Path, help="Absolute owner-local " + " or ".join(evidence_broker.RECEIPT_TYPES["--verify-receipt"]) + " file")
     start.add_argument("--verify-history", metavar="VERSION", help="Look up retained v2 observations for this version")
     start.add_argument("--verify-runtime", type=Path, help="Absolute runtime file to hash without executing it")
     start.add_argument("--output", choices=OUTPUT_MODES, default="jsonl")
@@ -495,6 +497,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    project_view = compact if args.brief else dict
     try:
         if args.command == "runtime-identity":
             _output({"command": args.command, **_controller_identity()})
@@ -526,7 +529,7 @@ def main(argv: list[str] | None = None) -> int:
                     heading = f"正在查看历史批次 · 创建于 {created} · 本次未启动审查"
                 else:
                     heading = f"正在查看批次进度 · 创建于 {created} · 本次查询未启动或恢复审查"
-                views.append({**view, "status_heading": heading})
+                views.append(project_view({**view, "status_heading": heading}))
             _output({"command": "status", "batches": views,
                      "no_target_write_attestation": True})
             return 0
@@ -536,7 +539,7 @@ def main(argv: list[str] | None = None) -> int:
                 batch = store.get_batch(args.batch_id)
                 if batch["project_key"] != project_key(identity):
                     raise ControllerInputError("PROJECT_MISMATCH")
-                _output(batch_view(store, args.batch_id, write=True))
+                _output(project_view(batch_view(store, args.batch_id, write=True)))
                 return 0
             store.initialize()
             candidates = find_resumable_batches(store, root)
@@ -595,8 +598,8 @@ def main(argv: list[str] | None = None) -> int:
             except TurnError as error:
                 result = {"controller_status": "PARTIAL", "diagnostic": str(error)}
                 code = 2
-            _output({"command": args.command, **result, **batch_view(store, batch_id, write=True),
-                     "restricted": restricted, "output_mode": args.output, "no_target_write_attestation": True})
+            _output(project_view({"command": args.command, **result, **batch_view(store, batch_id, write=True),
+                     "restricted": restricted, "output_mode": args.output, "no_target_write_attestation": True}))
             return code
     except (ValueError, KeyError, ControllerAlreadyRunning, StateStoreError, OSError, sqlite3.Error) as error:
         _output({"command": args.command, "disposition": str(error), "no_target_write_attestation": True})

@@ -104,8 +104,13 @@ def dispatch_member(run_id, data, role, attempt):
     if role == "reviewer":
         item["review_schema"] = data["review_schema"]
     else:
+        # Keep the original recommendation in the accepted record. The drafter
+        # derives a remedy from the finding and evidence, not the reviewer's preferred edit.
+        hidden = {"evidence_refs"}
+        if role == "proposer":
+            hidden.add("recommendation")
         item["validated_findings"] = [
-            {k: v for k, v in finding.items() if k != "evidence_refs"} for finding in data["validated_findings"]
+            {k: v for k, v in finding.items() if k not in hidden} for finding in data["validated_findings"]
         ]
     if role == "proposal-assessor":
         item["proposal_draft"] = data["proposal_draft"]
@@ -521,7 +526,7 @@ def verify_members(store, root, batch_id, attempt, inputs, prepared, char_limit,
                 if not failures:
                     failures.append((key, error))
 
-    with ThreadPoolExecutor(max_workers=2) as workers:
+    with ThreadPoolExecutor(max_workers=3) as workers:
         list(workers.map(check, jobs))
     if failures:
         detail["run_id"], error = failures[0]

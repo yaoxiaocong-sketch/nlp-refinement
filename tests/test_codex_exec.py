@@ -9,11 +9,28 @@ from nlp_refinement import codex_exec
 
 
 class TransportTests(unittest.TestCase):
+    def test_decision_rule_is_shared_and_required(self):
+        from tempfile import TemporaryDirectory
+        root = resources.files("nlp_refinement.resources")
+        policy = root.joinpath("decision-responsibility.md").read_text()
+        for role in ("reviewer", "defect-verifier", "proposer", "proposal-assessor"):
+            self.assertEqual(codex_exec.role_instructions(role),
+                             root.joinpath(role + ".md").read_text() + "\n" + policy)
+        with TemporaryDirectory() as folder:
+            path = Path(folder)
+            (path / "reviewer.md").write_text("role")
+            with patch.object(codex_exec.resources, "files", return_value=path):
+                for data in (None, b" ", b"\xff"):
+                    if data is not None:
+                        (path / "decision-responsibility.md").write_bytes(data)
+                    with self.assertRaisesRegex(codex_exec.TurnError, "reviewer-guide-unavailable"):
+                        codex_exec.reviewer_instructions()
+
     def turn(self, events, output=b"{}\n", returncode=0, stderr=b""):
         def run(argv, *, cwd, input, **kwargs):
             config = next(arg for arg in argv if arg.startswith("model_instructions_file="))
             path = Path(json.loads(config.split("=", 1)[1]))
-            self.assertEqual(path.read_bytes(), resources.files("nlp_refinement.resources").joinpath("reviewer.md").read_bytes())
+            self.assertEqual(path.read_bytes(), codex_exec.reviewer_instructions().encode())
             self.assertEqual(input, b"packet")
             self.assertEqual(argv[1:3], ["--no-daemon", "exec"])
             self.assertIn("--ignore-user-config", argv)

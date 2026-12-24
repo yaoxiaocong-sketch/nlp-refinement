@@ -72,13 +72,25 @@ class Meter:
         return response
 
 
+class RoleResult(unittest.TextTestResult):
+    """Record the failing assertion location without dumping model or fixture content."""
+    def _exc_info_to_string(self, err, test):
+        import traceback
+        kind, error, tb = err
+        frames = [frame.lineno for frame in traceback.extract_tb(tb)
+                  if Path(frame.filename).name == "test_role_guide_acceptance.py"]
+        reason = str(error) if str(error) in ("codex-process-timeout", "codex-workspace-routing-failed") else ""
+        return f"{kind.__name__} at role test lines {frames} {reason}".strip()
+
+
 def roles():
     os.environ["NLP_REFINEMENT_LIVE_ROLE_TESTS"] = "1"
     suite = unittest.defaultTestLoader.discover(str(ROOT / "tests"), pattern="test_role_guide_acceptance.py")
     with redirect_stdout(io.StringIO()):
-        result = unittest.TextTestRunner(stream=io.StringIO()).run(suite)
+        result = unittest.TextTestRunner(stream=io.StringIO(), resultclass=RoleResult).run(suite)
     if not result.wasSuccessful() or result.skipped or result.testsRun < 8:
-        failed = [case.id() for case, _ in result.failures + result.errors + result.skipped]
+        failed = [(case.id(), reason) for case, reason in result.failures + result.errors]
+        failed.extend((case.id(), "skipped") for case, _ in result.skipped)
         raise ValueError("Real role acceptance incomplete or failed", failed)
     return result.testsRun
 
@@ -117,7 +129,7 @@ def case_order(dest, economical):
     return jobs
 
 
-def run_cases(dest, live, *, economical=False):
+def run_cases(dest, live, *, economical=False, jobs=None, receipts=None):
     single, score = fixture(dest)
     original = cli.execute
     seen = set()
@@ -125,7 +137,7 @@ def run_cases(dest, live, *, economical=False):
     changed = []
     if economical and not live:
         raise ValueError("Offline replay must cover all cases")
-    for stage, key, case, reference in case_order(dest, economical):
+    for stage, key, case, reference in (case_order(dest, economical) if jobs is None else jobs):
         values = []
         for i in range(2):
             path = dest / (stage + "-trial") / f"{key}-{i}.json"
@@ -138,7 +150,8 @@ def run_cases(dest, live, *, economical=False):
                         result = original(prompt, instructions=instructions, output_schema=output_schema)
                     except cli.TurnError as error:
                         # Stop a failing transport before paying for another case.
-                        raise RuntimeError("Live transport failed", stage, key, i, str(error)) from None
+                        raise RuntimeError("Live transport failed", stage, key, i, str(error),
+                                           error.detail.get("routing_reason")) from None
                 else:
                     c = next(calls, None)
                     if not c or (c["prompt"], c["guide"], c["schema"]) != (
@@ -151,6 +164,11 @@ def run_cases(dest, live, *, economical=False):
                 if not result.thread or result.thread in seen:
                     raise ValueError("Missing or reused thread")
                 seen.add(result.thread)
+                if receipts is not None:
+                    receipts.append(dict(thread=cli.digest(result.thread.encode()), repetition=i,
+                                         prompt=cli.digest(prompt), guide=cli.digest(instructions.encode()),
+                                         schema=cli.digest(cli.canonical(output_schema).encode()),
+                                         output=cli.digest(result.output), reconnects=result.reconnect_count))
                 return result
 
             try:
@@ -179,7 +197,7 @@ def run_cases(dest, live, *, economical=False):
     return dict(correct=hits, stable_pairs=stable, threads=len(seen), affected=changed, attempted=attempted)
 
 
-def regression(live, *, economical=False):
+def regression(live, *, economical=False, checkpoint=None):
     with tempfile.TemporaryDirectory() as tmp, baseline.archive(
             "results.zip", baseline.RESULTS) as results, baseline.archive(
             "v12-support.zip", baseline.SUPPORT) as support:
@@ -187,6 +205,9 @@ def regression(live, *, economical=False):
         baseline.materialize(dest, results, support)
         baseline.verify_scores(results.read("v12/scores-trial.tsv").decode())
         if live:
+            if checkpoint is not None:
+                from fixed_journal import run_fixed
+                return run_fixed(dest, checkpoint, case_order(dest, False))
             return run_cases(dest, True, economical=economical)
         with patch.object(cli, "subprocess", None):
             return run_cases(dest, False)
@@ -198,7 +219,13 @@ def main():
     mode.add_argument("--qualify", action="store_true",
                       help="Live qualification. Test smaller inputs first, stop at the first miss")
     mode.add_argument("--live-full", action="store_true", help="Spend tokens on 8 roles and 44 fixed cases twice")
+    parser.add_argument("--journal", type=Path,
+                        help="New private directory for per-pair --live-full receipts (three test processes)")
     args = parser.parse_args()
+    if args.journal is not None and not args.live_full:
+        parser.error("--journal requires --live-full")
+    if args.journal is not None and args.journal.exists():
+        parser.error("Use a new journal directory")
     if not __debug__ or cli.MODEL != "gpt-6.3-astra":
         raise SystemExit("Require assertions and the verified model")
     if Path.cwd().resolve() != ROOT:
@@ -224,7 +251,8 @@ def main():
             with patch.object(cli, "subprocess", meter):
                 if args.live_full:
                     report["live_roles"] = roles()
-                fresh = report["fresh"] = regression(True, economical=args.qualify)
+                fresh = report["fresh"] = (regression(True, checkpoint=args.journal) if args.journal is not None
+                                            else regression(True, economical=args.qualify))
                 if (fresh.get("stopped") or fresh["correct"] != 88 or fresh["stable_pairs"] != 44
                         or fresh["threads"] < 88 or fresh["affected"]):
                     raise SystemExit("Full acceptance failed")

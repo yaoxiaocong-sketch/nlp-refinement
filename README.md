@@ -2,9 +2,9 @@
 
 Review natural-language instructions in a repository, trace findings to evidence and get independently assessed edit proposals. Run the workflow from Codex or a terminal. Applying and testing changes is **human-only**.
 
-**[v0.22.0](https://github.com/yaoxiaocong-sketch/nlp-refinement/releases/tag/v0.22.0)** · [Python package](https://pypi.org/project/nlp-refinement-cli/0.22.0/) · [First review](#first-review) · [Recheck a cross-file candidate](#recheck-a-cross-file-candidate)
+**[v0.22.1](https://github.com/yaoxiaocong-sketch/nlp-refinement/releases/tag/v0.22.1)** · [Python package](https://pypi.org/project/nlp-refinement-cli/0.22.1/) · [First review](#first-review) · [Recheck a cross-file candidate](#recheck-a-cross-file-candidate)
 
-In v0.22.0 the review asks **who makes the decision**. A Skill that chooses an input needs enough information to choose correctly. A Skill that forwards a user-supplied value can rely on the controller to reject invalid input and explain what to do next.
+The review asks **who makes the decision**. A Skill that chooses an input needs enough information to choose correctly. A Skill that forwards a user-supplied value can rely on the controller to reject invalid input and explain what to do next.
 
 ## Install or upgrade
 
@@ -15,7 +15,7 @@ Use Python 3.11 or later. Model-backed reviews require an authenticated Codex CL
 For a new installation, register the release and install the Plugin.
 
 ```sh
-codex plugin marketplace add https://github.com/yaoxiaocong-sketch/nlp-refinement.git --ref v0.22.0
+codex plugin marketplace add https://github.com/yaoxiaocong-sketch/nlp-refinement.git --ref v0.22.1
 codex plugin add nlp-refinement-cli@nlp-refinement
 codex plugin list --marketplace nlp-refinement --json
 ```
@@ -29,11 +29,11 @@ Open a new Codex session and run `$nlp-refine-setup`. Review the installation pr
 In your chosen Python environment, install the pinned CLI and check which controller the shell resolves.
 
 ```sh
-python3 -m pip install "nlp-refinement-cli==0.22.0"
+python3 -m pip install "nlp-refinement-cli==0.22.1"
 nlp-refinement-controller runtime-identity
 ```
 
-Check `distribution_version` for `0.22.0`, `executable` for the intended path and `interface_version` for `nlp-refinement-batch-codex-exec/v1`.
+Check `distribution_version` for `0.22.1`, `executable` for the intended path and `interface_version` for `nlp-refinement-batch-codex-exec/v1`.
 
 ## First review
 
@@ -181,6 +181,13 @@ python3 scripts/validate_m0_contract.py
 ```
 
 `python3 scripts/lint_evidence.py` checks evidence retrieval and handoff offline using isolated fixtures and a simulated model transport. It checks named sources, contracts, counterevidence, budget limits, stale snapshots, and the actual packets delivered to each role. Required checks that fail, disappear or skip return a nonzero exit code. The M0 contract command runs the same lint in CI. Passing this lint establishes coverage of the fixtures only. Model recall and decision quality require separate live evaluation.
+
+The contract command also checks CLI examples in tracked root documents,
+`docs/` and Plugin Skills against the two Python argument parsers. Write
+complete commands in inline code or on separate shell lines. Backslash
+continuations are supported. The check parses examples without running them.
+It checks release pins and selected schema references. It cannot verify
+free-form prose, external tools or actual file contents supplied at runtime.
 
 ### Maintainer acceptance
 

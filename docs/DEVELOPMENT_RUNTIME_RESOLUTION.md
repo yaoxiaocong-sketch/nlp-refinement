@@ -1,34 +1,15 @@
 # Development runtime resolution
 
-This document defines a developer-only way to bind a TUI acceptance run to one
-installed feature CLI without relying on `PATH`. It is not a public installer,
-a replacement for the release bootstrap, or an OS sandbox.
-
-## Why it exists
-
-An executable name and a distribution version are not sufficient identity. A
-login shell can reorder `PATH`, and two installations can report the same
-version while exposing different command sets. A native TUI workflow must stop
-before a Batch or model call when it cannot prove that its selected CLI has the
-TUI-native interface.
+The maintenance CLI exposes `runtime-resolve` for checking a developer
+descriptor against a specific installed maintenance executable. The current
+review Skill does not accept a descriptor argument. For a controller check,
+invoke the intended absolute controller path with `runtime-identity` and
+verify it against [the controller interface](../README.md#terminal-only).
 
 ## Developer descriptor
 
-The developer creates a JSON file outside the target project. The descriptor
-is a developer-control artifact and must not be committed to a reviewed target
-project. The developer invokes it explicitly for the one acceptance run or
-recovery:
-
-```text
-$nlp-review-propose start --development-runtime-descriptor /absolute/path/to/development-runtime.json
-$nlp-review-propose resume --development-runtime-descriptor /absolute/path/to/development-runtime.json
-```
-
-The normal user entries remain `$nlp-review-propose start` and
-`$nlp-review-propose resume`. The Skill must not
-discover a descriptor from `PATH`, the project, an environment variable, or a
-plugin cache path: those can be changed by login shells or untrusted project
-artifacts without an explicit developer decision.
+Keep this developer-owned JSON file outside the target. Use absolute paths
+for the maintenance executable and a separate disposable state directory.
 
 ```json
 {
@@ -45,8 +26,7 @@ artifacts without an explicit developer decision.
 }
 ```
 
-The descriptor must name exactly the CLI console script installed in the
-isolated environment. Before the Skill runs a workflow command, it invokes:
+Invoke the exact executable named in the descriptor.
 
 ```sh
 /absolute/path/to/isolated-venv/bin/nlp-refinement runtime-resolve \
@@ -59,10 +39,9 @@ that the wheel was independently authenticated at runtime, that a child has an
 OS sandbox, or that native-child orchestration works. The wheel hash is
 traceability data from the explicit developer build/install receipt.
 
-`state_root` is also absolute and is returned by the resolver. The Skill passes
-it explicitly as `--state-root` to every later scan, Batch, adapter, and
-recovery invocation. It must not rely on `NLP_REFINEMENT_STATE_ROOT`: a TUI
-tool shell may reset environment variables before launching a CLI.
+The resolver returns the absolute `state_root`. Pass it explicitly with
+`--state-root` before each maintenance subcommand. Resolution does not
+register a controller or select a runtime for the Plugin.
 
 ## Failure behavior
 

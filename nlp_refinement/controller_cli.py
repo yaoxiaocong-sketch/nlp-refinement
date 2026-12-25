@@ -495,6 +495,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def validate_start_options(args: argparse.Namespace) -> None:
+    """Check option combinations without opening project files or state."""
+    if (args.candidate or args.evidence) and not args.recheck:
+        raise ControllerInputError("RECHECK_BATCH_REQUIRED")
+    if (args.verify_history is None) != (args.verify_runtime is None):
+        raise ControllerInputError("HISTORY_VERSION_AND_RUNTIME_REQUIRED")
+    if args.recheck and (args.verify_source or args.verify_receipt or args.verify_runtime):
+        raise ControllerInputError("USE_CROSS_OBSERVATION_FOR_RECHECK")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     project_view = compact if args.brief else dict
@@ -549,13 +559,8 @@ def main(argv: list[str] | None = None) -> int:
                     raise ControllerInputError("MULTIPLE_RESUMABLE_BATCHES")
                 if not args.recheck and candidates:
                     raise ControllerInputError("RESUME_REQUIRED")
-                if (args.candidate or args.evidence) and not args.recheck:
-                    raise ControllerInputError("RECHECK_BATCH_REQUIRED")
-                if (args.verify_history is None) != (args.verify_runtime is None):
-                    raise ControllerInputError("HISTORY_VERSION_AND_RUNTIME_REQUIRED")
+                validate_start_options(args)
                 if args.recheck:
-                    if args.verify_source or args.verify_receipt or args.verify_runtime:
-                        raise ControllerInputError("USE_CROSS_OBSERVATION_FOR_RECHECK")
                     prepared = prepare_cross_followup(store, root, project_key(identity), args, candidates)
                 else:
                     selection = evidence_broker.select(root, args.verify_source, args.verify_receipt)

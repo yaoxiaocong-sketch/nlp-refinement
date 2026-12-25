@@ -1,4 +1,6 @@
-# 正式入口接入新版审查流程：功能与验收对照表
+# 历史验收记录 · 0.17.0 前台批处理集成
+
+> 本文保留当时的分支、环境、命令和实测结果，仅说明当时的验收范围。现行操作见 [README](../README.md)，当前源码的检查步骤见[验证说明](../README.md#verify-a-source-checkout)。
 
 改造前基线为 `feature/tui-first-launcher@31ae2fb`。集成工作树为 `nlp-refinement-batch-codex-exec`，分支为 `feature/batch-codex-exec`。改造对象是原产品的批处理流程。终端和正式 Skill 共用一个前台入口、一套准入规则和一本权威账本。用户在目标项目执行一次“开始审查”，即可审查全部符合策略的产物，随后可以关闭窗口并查询已经持久化的结果。
 

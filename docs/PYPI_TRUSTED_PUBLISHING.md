@@ -1,15 +1,10 @@
 # PyPI Trusted Publishing
 
-This project is configured to publish `nlp-refinement-cli` from the GitHub
-repository `yaoxiaocong-sketch/nlp-refinement` through PyPI Trusted Publishing
-once the pending publisher has been added in PyPI. The workflow is deliberately
-manual: adding it does not publish a package.
+The manual [release workflow](../.github/workflows/pypi-publish.yml) publishes
+`nlp-refinement-cli` via PyPI Trusted Publishing. Routine releases reuse the
+existing publisher. Check the following settings when changing the binding.
 
-## One-time PyPI configuration
-
-Before the first manual workflow run, the PyPI account owner (`yaoxiaocong`)
-must add a GitHub Actions pending Trusted Publisher in PyPI account settings.
-Use exactly these values:
+## Trusted Publisher settings
 
 | PyPI field | Value |
 | --- | --- |
@@ -31,9 +26,9 @@ the publishing workflow.
 ## What the workflow does
 
 `.github/workflows/pypi-publish.yml` has only a `workflow_dispatch` trigger.
-It cannot run because a branch is pushed, a pull request is opened, or a GitHub
-release is created. A maintainer must deliberately choose **Run workflow** in
-the GitHub Actions page.
+Pushing a branch, opening a pull request or creating a GitHub Release does
+not publish a package. A maintainer must choose **Run workflow** in GitHub
+Actions for the matching tag.
 
 The `verify-release-asset` job has only `contents: read`. It checks out the
 selected revision, runs the local test and contract suites, then downloads the
@@ -47,10 +42,8 @@ from GitHub Actions and gives it to PyPI through
 `pypa/gh-action-pypi-publish@release/v1`. It contains no PyPI password, API
 token, or repository secret.
 
-Running the workflow after the pending publisher has been configured will
-publish those same verified wheel bytes to PyPI. Do not run it until the
-matching GitHub Release has been created and the version, package contents,
-and release decision have been reviewed.
+Run the workflow only after reviewing the matching GitHub Release, version
+and package contents. It publishes the verified release wheel to PyPI.
 
 ## One wheel, two channels
 
@@ -79,6 +72,11 @@ CI proves the committed source tests and verifies the released bytes; it does
 not claim reproducible builds across toolchains.
 
 ## Finish a local release installation
+
+Check `codex plugin marketplace list` for the installed source and tag.
+Refreshing a pinned source keeps its tag. Follow the [Plugin upgrade steps](../README.md#codex-plugin)
+for the intended release and verify the installed Plugin version before
+finalizing the matching controller. Preserve unrelated or custom sources.
 
 Use the installed Plugin root reported by Codex and the absolute controller path
 from the installation. Run this from the matching release checkout.

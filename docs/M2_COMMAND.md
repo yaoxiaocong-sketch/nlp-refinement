@@ -5,11 +5,15 @@
 
 ## Canonical interface
 
-M2's runnable interface is the separately installed `nlp-refinement` command, with
-`start`, `status`, and `resume` subcommands. The included `$nlp-review-propose`
-Skill gives an installed plugin an invocation surface, but this repository does not
-claim that every Codex host discovers it as `$nlp-review-propose` without installation and
-host capability verification.
+The maintenance CLI operates on individual runs. The review Skill uses
+`nlp-refinement-controller` for batches. These low-level examples take
+caller-supplied values.
+
+```sh
+nlp-refinement start --project-dir PROJECT_DIR --redacted-brief-file BRIEF_FILE --snapshot-hash SHA256
+nlp-refinement status --run-id RUN_ID
+nlp-refinement resume --run-id RUN_ID --observed-snapshot-hash SHA256
+```
 
 `start` requires a target directory, a caller-supplied **redacted** brief, and
 a caller-observed snapshot SHA-256. It creates `DRAFT`, transitions it to

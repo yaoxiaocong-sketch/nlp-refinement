@@ -1,6 +1,14 @@
-# 跨文件审查首版验收
+# 跨文件候选复查与首版验收
 
 ## 有新证据时怎样复核
+
+先用 `nlp-refinement-controller status BATCH_ID` 查看原批次。只读查询不会启动复查。控制器根据原批次及当前成员状态判断复查资格。
+
+- 只有一个待复查候选时，可以直接运行 `nlp-refinement-controller start --recheck BATCH_ID`。
+- 返回 `CHOOSE_PENDING_CANDIDATE` 时，从返回列表中选择目标指纹，再按下方示例传入。文件内编号不能代替指纹。
+- 返回 `NO_RECHECKABLE_CANDIDATE` 时停止，核对批次及指定的指纹。
+
+复查的 `--evidence` 只接受 `cross-observation/v1`。新批次的 `--verify-receipt` 使用 `defect-observation/v1` 或 `defect-observation/v2`，两种入口的回执不能互换。
 
 控制器在审查阶段记录候选指纹、源文件快照、初判理由、所缺事实和支持／排除条件。对于安装与诊断两份 Skill 的默认查找问题，控制器只读识别已核对过的诊断实现，把适用条件和分支结果交给跨文件 reviewer 再判一次。不能识别的版本留待补证。只读查看批次不会派发模型。
 
@@ -27,7 +35,7 @@ nlp-refinement-controller start --recheck BATCH_ID --candidate FINGERPRINT --evi
 
 主引文属于拟修改的文件。reviewer 为每段额外的必要引文返回成员引用。控制器核对来源，在引文位置唯一时给出行号。涉及多份文件的候选由新的 reviewer 上下文复核，只收到候选和涉及的快照。复核可确认冲突、认定同一份文件足以证明、认定相容，或指出证据不足。proposer 和独立 assessor 都收到已接受发现所依据的来源。其他来源的文件变化或不可用会阻断依赖它的待交付修改。历史查看使用入账事实。
 
-## 真实模型样例
+## 首版真实模型样例（历史记录）
 
 使用开发控制器、ChatGPT 登录的 Codex CLI 0.174.0、gpt-6.2-sol 和 low 推理强度。每种错误及其对照各安排一次，另对第一种错误做了一次联调复验。每一对的两个版本分属不同批次。第 2、3、5 类共同进入同一个六文件批次，分别按各自的语义判读。
 

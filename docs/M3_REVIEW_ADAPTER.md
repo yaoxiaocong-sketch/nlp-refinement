@@ -5,52 +5,40 @@
 
 ## Boundary
 
-The batch reviewer returns `review-judgment/v2` without a fingerprint. After checking the closed schema and literal evidence against the dispatched snapshot, the root computes each fingerprint as SHA-256 over the compact UTF-8 JSON array below (no ASCII escaping, whitespace separators, or text normalization).
+The controller materializes each review from `review-judgment/v3`. It checks
+the fields and literal quotes against the dispatched snapshots. The reviewer
+does not assign fingerprints. For a single source, [the adapter](../nlp_refinement/review_adapter.py)
+hashes the following compact UTF-8 JSON array with SHA-256.
 
 ```text
 ["snapshot-finding/v2", artifact_relative_path, snapshot_hash, category, invariant_id, evidence]
 ```
 
-An identical tuple in the same result rejects the phase. Explanatory wording, finding order and attempt ID do not enter the digest. A different quote or invariant produces a different key even when a human considers the underlying concerns equivalent. The receipt records the scheme and the digest of the original model response. The accepted review contains the local fingerprints.
+With multiple sources the scheme becomes `snapshot-finding-with-sources/v1`.
+The adapter appends a sorted list of triples containing each relative path,
+snapshot hash and quote. Changing a supporting quote can therefore change
+the fingerprint. An identical fingerprint repeated in one result is rejected.
 
-The low-level adapter also accepts a pre-materialized v6 result through:
-
-```sh
-nlp-refinement review --run-id <run-id> \
-  --review-result-file <result.json> --observed-snapshot-hash <sha256> \
-  --redaction-status caller-attested-redacted
-```
-
-The adapter validates the strict v6 result schema before writing. Every finding
-must declare `category` and `evidence_plane`. It records the
-submitted JSON as a review artifact, creates structured findings, and
-transitions `READY -> REVIEWING -> TRIAGING`. It does not call tools found in
-the review result or in the target artifacts.
-
-Each category limits which evidence planes can support the finding. See [the taxonomy](M6_FINDING_TAXONOMY.md).
-
-Those state transitions, the artifact, and all finding changes are one SQLite
-transaction. A rejected planned finding rolls the whole review phase back to
-its original READY run rather than leaving an intermediate REVIEWING state.
+[Batch acceptance](../nlp_refinement/batch_workflow.py) calls `ingest_review`
+internally after verification. The public entry point is
+`nlp-refinement-controller start`. There is no public result import command.
+The adapter validates the v6 result, including the permitted combinations of
+[category and evidence plane](M6_FINDING_TAXONOMY.md). It records the artifact,
+findings and transitions from `READY` through `REVIEWING` to `TRIAGING` in
+one transaction. A rejected finding rolls back the phase.
 
 ## Deduplication and stopping evidence
 
-The adapter owns IDs and writes. It assigns `F-001`, `F-002`, and so on;
-the external reviewer cannot pick them. A matching fingerprint for an **open**
-finding increments `repeat_count`, records a new review-artifact reference, and
-updates `last_probe`. Severity, gate, invariant, evidence plane,
-and category must exactly match the existing finding, otherwise the input is
-rejected before any state transition.
+The adapter assigns file-local IDs such as `F-001`. A matching fingerprint
+for an open finding increments `repeat_count` and updates `last_probe`.
+Severity, gate, invariant, evidence plane, category, evidence confidence,
+impact scope and claim status must match. A closed finding or a conflicting
+classification blocks the write.
 
-The second duplicate with the same probe is reported as a
-`NO_MATERIAL_DELTA` candidate. M3 deliberately does not set that terminal
-outcome: a later integrity gate must still consider the finding, its evidence,
-high-risk assumptions, and acceptance traces.
-
-M3 deduplicates exact fingerprints only. It cannot prove that differently
-worded concerns are semantically identical, and treats a directly imported v6
-fingerprint as untrusted structured input. A later independent review or
-reclassification phase must provide that stronger semantic evidence.
+If the probe matches the previous probe and the updated repeat count is
+at least two, the adapter reports a `NO_MATERIAL_DELTA` candidate. It leaves
+the terminal decision open. Fingerprint equality alone cannot establish
+semantic equivalence between differently worded concerns.
 
 ## Evidence boundary
 

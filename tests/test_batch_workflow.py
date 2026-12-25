@@ -2521,6 +2521,28 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.cli("start")["workflow_status"], "COMPLETE")
 
+    def test_proposal_structure_enforced_without_repairing_invalid_json(self):
+        from dataclasses import replace
+        original = self.turn
+        seen = []
+
+        def capture(prompt, **kwargs):
+            role = json.loads(prompt)["role"]
+            final = original(prompt, **kwargs)
+            if role in ("proposer", "proposal-assessor"):
+                seen.append(role)
+                self.assertTrue(kwargs["output_schema"]["properties"]["items"])
+                if len(seen) == 1:
+                    return replace(final, output=b'{"items":[')
+            return final
+
+        self.turn = capture
+        rejected = self.cli("start", expected=2)
+        self.assertEqual(rejected["diagnostic"], "invalid-response-json")
+        self.assertEqual(seen, ["proposer"])
+        self.assertEqual(self.cli("resume")["workflow_status"], "COMPLETE")
+        self.assertEqual(seen, ["proposer", "proposer", "proposal-assessor"])
+
     def test_failed_assessment_resumes_from_durable_draft(self):
         def interrupt(role, rows):
             if role == "proposal-assessor":

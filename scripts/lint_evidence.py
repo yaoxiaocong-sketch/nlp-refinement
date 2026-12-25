@@ -9,6 +9,8 @@ sys.path[:0] = [str(ROOT / "tests"), str(ROOT)]
 # Explicit IDs prevent deletion or renaming from silently reducing coverage.
 REQUIRED = {
     "retrieval": (
+        "test_interface_evidence.OptionFlow.test_definitions_and_calls_displace_unrelated_same_name_fields",
+        "test_interface_evidence.InterfaceCoverage.test_consumer_survives_noisy_members_and_late_option",
         "test_named_handoff.NamedHandoff.test_alias_is_only_resolved_when_unique_and_index_complete",
         "test_evidence_continuity.OptionLookup.test_named_source_without_flag_or_self_reference",
         "test_batch_workflow.BatchTests.test_named_contract_precedes_candidate_without_shared_field",
@@ -20,6 +22,8 @@ REQUIRED = {
         "test_evidence_continuity.OptionLookup.test_multi_option_fairness_and_specific_budget_reason",
     ),
     "handoff": (
+        "test_proposal_schema.ProposalSchemaTests.test_scoring_depends_on_the_actual_draft_per_member_and_finding",
+        "test_batch_workflow.BatchTests.test_proposal_structure_enforced_without_repairing_invalid_json",
         "test_codex_exec.TransportTests.test_decision_rule_is_shared_and_required",
         "test_proposal_independence.ProposalIndependence.test_upstream_suggestion_is_not_an_execution_contract",
         "test_named_handoff.NamedHandoff.test_named_contract_survives_no_shared_symbols",

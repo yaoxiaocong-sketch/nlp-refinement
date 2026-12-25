@@ -2,7 +2,7 @@
 
 Review natural-language instructions in a repository, trace findings to evidence and get independently assessed edit proposals. Run the workflow from Codex or a terminal. Applying and testing changes is **human-only**.
 
-**[v0.22.1](https://github.com/yaoxiaocong-sketch/nlp-refinement/releases/tag/v0.22.1)** · [Python package](https://pypi.org/project/nlp-refinement-cli/0.22.1/) · [First review](#first-review) · [Recheck a cross-file candidate](#recheck-a-cross-file-candidate)
+**[v0.22.2](https://github.com/yaoxiaocong-sketch/nlp-refinement/releases/tag/v0.22.2)** · [Python package](https://pypi.org/project/nlp-refinement-cli/0.22.2/) · [First review](#first-review) · [Recheck a cross-file candidate](#recheck-a-cross-file-candidate)
 
 The review asks **who makes the decision**. A Skill that chooses an input needs enough information to choose correctly. A Skill that forwards a user-supplied value can rely on the controller to reject invalid input and explain what to do next.
 
@@ -15,7 +15,7 @@ Use Python 3.11 or later. Model-backed reviews require an authenticated Codex CL
 For a new installation, register the release and install the Plugin.
 
 ```sh
-codex plugin marketplace add https://github.com/yaoxiaocong-sketch/nlp-refinement.git --ref v0.22.1
+codex plugin marketplace add https://github.com/yaoxiaocong-sketch/nlp-refinement.git --ref v0.22.2
 codex plugin add nlp-refinement-cli@nlp-refinement
 codex plugin list --marketplace nlp-refinement --json
 ```
@@ -29,11 +29,11 @@ Open a new Codex session and run `$nlp-refine-setup`. Review the installation pr
 In your chosen Python environment, install the pinned CLI and check which controller the shell resolves.
 
 ```sh
-python3 -m pip install "nlp-refinement-cli==0.22.1"
+python3 -m pip install "nlp-refinement-cli==0.22.2"
 nlp-refinement-controller runtime-identity
 ```
 
-Check `distribution_version` for `0.22.1`, `executable` for the intended path and `interface_version` for `nlp-refinement-batch-codex-exec/v1`.
+Check `distribution_version` for `0.22.2`, `executable` for the intended path and `interface_version` for `nlp-refinement-batch-codex-exec/v1`.
 
 ## First review
 
@@ -107,6 +107,8 @@ If a claim remains unresolved, the verifier can request more evidence within the
 
 The fallback search follows named interfaces, direct calls in return statements and declared names such as `order_details_v2` when the reviewed rule identifies both the interface and version. These text matches are leads. A missing field alone cannot identify its producer. A conflicting judgment with cited evidence may be reconsidered once without new excerpts within the same three follow-up turns. This uses a fresh context and bypasses cached decisions. A corrected decision still requires the normal independent check. When the budget is exhausted, the unresolved claim remains visible.
 
+For CLI options, the reviewer looks for both declarations and the code that consumes the values. The verifier groups adjacent declarations and prioritizes links between Python functions that use the same option. These matches guide the search. The verifier must still check whether the code applies to the claim.
+
 The reviewer lookup and each verifier investigation have separate budgets. Each covers at most 512 candidate files and 8 MB, 16 distinct queries and 16 excerpts totaling at most 48,000 characters. It skips hidden paths, links, common build and dependency trees, unreadable files and detected secrets. The review report lists queries, matched line ranges, evidence hashes, judgments and the stop reason. Status and report export use recorded results. Resume retains the batch's authorization and checks previously used files before advancing.
 
 To supply additional evidence directly, name individual files when starting the batch. Each explicitly selected file is sent in full to the verifier for each file with candidates. Use only material suitable for the model.
@@ -167,7 +169,7 @@ The reviewer receives the complete severity and disposition table used by the ro
 
 For a finding, the primary quote belongs to the proposed edit target. The reviewer identifies every additional necessary quote and its source member. The controller checks each quote against its snapshot. Candidates that require several files go to a fresh reviewer context with the cited documents to examine their scope, precedence and any intermediate transformations. Confirmed cross-file findings carry the verified sources and an explicit editing assumption into the proposal and independent assessment. A changed source blocks downstream acceptance. Status records which files were reviewed together. Files in different review groups have no joint coverage.
 
-For proposals and assessments, each response identifies the dispatched artifact with an attempt-specific member reference and each finding with its finding ID. The root binds the snapshot, review, path and exact draft from the dispatch receipt. The proposer supplies the edit and its rationale. The assessor supplies eight component scores, a recommendation and a reason per finding. The root validates the score ranges, sums the scores and enforces the minimums for a positive recommendation. A high score still permits an independent negative recommendation.
+For proposals and assessments, each response identifies the dispatched artifact with an attempt-specific member reference and each finding with its finding ID. The root binds the snapshot, review, path and exact draft from the dispatch receipt. The controller generates structured output constraints for both roles. When an edit is available, the assessor scores it across eight components and evaluates its premise. When the proposer identifies missing evidence instead of drafting an edit, the assessor evaluates the premise and whether the missing information prevents drafting. That response has no edit scores or recommendation. The root validates the score ranges, sums the scores and enforces the minimums for a positive recommendation. A high score still permits an independent negative recommendation.
 
 </details>
 

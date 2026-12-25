@@ -152,6 +152,55 @@ def name_rank(path, hint):
     return 2
 
 
+def linked_uses(lines, uses):
+    """Rank local call edges between option users. These are search leads only."""
+    if len(uses) < 2:
+        return uses
+    seen, ambiguous, wanted = set(), set(), set(uses)
+    bound, calls = {}, {}
+    current = None
+    for i, line in enumerate(lines):
+        if not line or line.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace():
+            definition = DEFINITION.match(line.removeprefix("async "))
+            current = definition[1] if definition else None
+            if current in seen:
+                ambiguous.add(current)
+            if current:
+                seen.add(current)
+        elif current:
+            if i in wanted:
+                bound.setdefault(current, i)
+            calls.setdefault(current, set()).update(re.findall(r"(?<![.\w])([A-Za-z_]\w*)\s*\(", line))
+    for name in ambiguous:
+        bound.pop(name, None)
+    links = []
+    for name, start in bound.items():
+        targets = (calls.get(name, set()) & bound.keys()) - {name}
+        if targets:
+            links.append((-len(targets), start, sorted(bound[t] for t in targets)))
+    priority = {}
+    for _, index, targets in sorted(links):
+        priority[index] = None
+        priority.update(dict.fromkeys(targets))
+    return [*priority, *(i for i in uses if i not in priority)]
+
+
+def declaration_windows(lines):
+    """Give adjacent flags identical source coordinates for shared deduplication."""
+    windows = {}
+    group = []
+    for i, line in enumerate(lines):
+        if "--" not in line or not OPTION.search(line):
+            continue
+        if group and (i != group[-1] + 1 or i - group[0] > 6):
+            group = []
+        group.append(i)
+        windows[i] = group
+    return windows
+
+
 def option_hits(files, option, symbol, hint=""):
     """Look across the whole eligible index before ranking declarations and consumers."""
     literal = re.compile(r"(?<![\w-])" + re.escape(option) + r"(?![\w-])", re.ASCII)
@@ -170,12 +219,20 @@ def option_hits(files, option, symbol, hint=""):
                 path.count("/"), path)
         matches.append((rank, lines, sorted(literals), uses, kind, src))
     for _, lines, literals, uses, kind, src in sorted(matches, key=lambda entry: entry[0]):
+        if kind == "source" and literals and src["relative_path"].endswith(".py"):
+            uses = linked_uses(lines, uses)
+        windows = declaration_windows(lines) if literals else {}
         covered = set()
         for indexes, after in ((literals, 7), (uses, 30)):
             for index in indexes:
                 if index in covered:
                     continue
                 start, end = max(0, index - 6), min(len(lines), index + after)
+                if indexes is literals and index in windows:
+                    group = windows[index]
+                    left, right = max(0, group[0] - 6), min(len(lines), group[-1] + after)
+                    if len("\n".join(lines[left:right])) <= MAX_EXCERPT_CHARS:
+                        start, end = left, right
                 if len(lines) - end <= 12:
                     end = len(lines)
                 if len("\n".join(lines[start:index + 1])) > MAX_EXCERPT_CHARS:
@@ -348,6 +405,24 @@ class ProjectEvidence:
     def search(self, request, *, reserve=None):
         symbol = request["symbol"]
         hint = request.get("hint", request.get("question", ""))
+        if request["kind"] == "interface":
+            for kind, source in self.files:
+                if kind != "source" or source["relative_path"] != symbol:
+                    continue
+                lines = source["text"].split("\n")
+                hits = []
+                for start, end in request["spans"]:
+                    excerpt = "\n".join(lines[start:end])
+                    if len(excerpt) > MAX_EXCERPT_CHARS:
+                        self.mark_limit("excerpt-size")
+                        continue
+                    hits.append(((), (symbol, start, end), dict(source, kind=kind, discovered=True,
+                                text=excerpt, first_line=start + 1, last_line=end)))
+                    if len(hits) > 4:
+                        break
+                yield from self.emit(hits, reserve)
+                return
+            return
         if request["kind"] in ("named-source", "named-contract"):
             # Only select pre-screened snapshots. Never resolve a supplied path.
             hits = []
@@ -379,7 +454,9 @@ class ProjectEvidence:
             return
         if request.get("option"):
             hits = []
+            matched = False
             for location, doc in option_hits(self.files, request["option"], symbol, hint):
+                matched = True
                 if len(doc["text"]) > MAX_EXCERPT_CHARS:
                     self.mark_limit("excerpt-size")
                 elif not any(p == location[0] and a <= location[1] and b >= location[2]
@@ -387,7 +464,7 @@ class ProjectEvidence:
                     hits.append(((), location, doc))
                 if len(hits) > 4:
                     break
-            if hits:
+            if matched:
                 yield from self.emit(hits, reserve)
                 return
         pattern = re.compile(r"\b" + re.escape(symbol) + r"\b")

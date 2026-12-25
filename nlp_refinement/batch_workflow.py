@@ -10,7 +10,7 @@ import sqlite3
 import tempfile
 import time
 
-from . import codex_exec, cross_review, defect_verification, premise_verification, reviewer_evidence, rule_impact
+from . import codex_exec, cross_review, proposal_schema, defect_verification, premise_verification, reviewer_evidence, rule_impact
 from .codex_exec import TurnError, canonical, decode, digest, safe_strings
 from .patch_proposal_adapter import ingest_patch_proposal, validate_assessment, validate_patch_proposal
 from .review_adapter import (
@@ -607,7 +607,8 @@ def run_phase(store, root, batch_id, role, members, progress, *, char_limit=None
         executable = shutil.which("codex")
         if executable and Path(executable).resolve().is_relative_to(root):
             raise TurnError("codex-executable-inside-target")
-        schema = cross_review.review_output_schema(bindings, packet["contract"]) if role == "reviewer" else None
+        schema = (cross_review.review_output_schema(bindings, packet["contract"]) if role == "reviewer"
+                  else proposal_schema.output(packet))
         if schema:
             facts["output_schema_sha256"] = digest(canonical(schema).encode())
         store.phase_event(batch_id, "phase-dispatch", facts, now())

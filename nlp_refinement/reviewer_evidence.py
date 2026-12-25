@@ -2,7 +2,7 @@
 from itertools import zip_longest
 import re
 
-from . import evidence_broker, investigation, reviewer_links
+from . import evidence_broker, investigation, reviewer_links, interface_evidence
 from .codex_exec import TurnError, canonical
 
 NOTICE = (
@@ -77,12 +77,13 @@ def attach(root, inputs, packet, limit):
         docs[doc["relative_path"]] = doc
     indexed = search.files
     search.files = [(kind, src) for kind, src in search.files if src["relative_path"] not in docs]
+    interfaces = list(interface_evidence.collect(search, inputs))
     groups = [queries(item["artifact_model_view"], search.definitions) for item in inputs.values()]
     requests = (q for group in zip_longest(*groups) for q in group if q)
     # Take one excerpt per clue before spending the remaining budget on further hits.
     clues = list(search.bounded_requests(requests))
     matches = [search.search(q) for q in clues]
-    found = [doc for group in zip_longest(*matches) for doc in group if doc]
+    found = interfaces + [doc for group in zip_longest(*matches) for doc in group if doc]
     names = [q['symbol'] for q in clues if q['symbol'] in search.definitions]
     found.extend(reviewer_links.collect(search, indexed, names, docs))
     budget = limit - len(canonical(dict(packet, instructions=packet["instructions"] + NOTICE,

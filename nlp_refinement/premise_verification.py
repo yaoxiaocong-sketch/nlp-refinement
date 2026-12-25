@@ -2,7 +2,7 @@
 import ast
 import re
 
-from . import codex_exec
+from . import codex_exec, proposal_schema
 from .codex_exec import TurnError, canonical, decode, digest, safe_strings
 from .refine import now_epoch
 from .state_store import ReusedThread
@@ -191,10 +191,12 @@ def reassess(store, batch_id, attempt, checks, char_limit, progress, assessor_in
         receipt = {"parent_attempt": attempt, "prompt_sha256": digest(wire.encode()), "prompt_chars": len(wire),
                    "instructions_sha256": digest(assessor_instructions.encode()), "model": codex_exec.MODEL,
                    "bindings": {r: checks[r][1]["identity"] for r in packet["items"]}}
+        schema = proposal_schema.output(packet)
+        receipt["output_schema_sha256"] = digest(canonical(schema).encode())
         store.phase_event(batch_id, "premise-check-dispatch", receipt, now_epoch())
         progress("premise-reassessment")
         try:
-            final = codex_exec.execute(wire.encode(), instructions=assessor_instructions)
+            final = codex_exec.execute(wire.encode(), instructions=assessor_instructions, output_schema=schema)
         except TurnError as error:
             store.phase_event(batch_id, "premise-check-failed",
                               dict(receipt, diagnostic=str(error), diagnostic_detail=error.detail), now_epoch())
@@ -233,7 +235,7 @@ def reassess(store, batch_id, attempt, checks, char_limit, progress, assessor_in
         if empty_size + extra > char_limit:
             check["method"] = "evidence-exceeds-input-limit"
             continue
-        if packet["items"] and size + extra + 1 > char_limit:
+        if packet["items"] and (size + extra + 1 > char_limit or len(packet["items"]) >= 500):
             dispatch()
             packet["items"].clear()
             size = empty_size

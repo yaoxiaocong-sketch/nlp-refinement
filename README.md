@@ -1,30 +1,105 @@
 # NLP-refinement
 
-Run a human-only review from the project root. New reviews search eligible project files and send matching excerpts to the model. Start only where that sharing is permitted.
+Review natural-language instructions in a repository, trace findings to evidence and get independently assessed edit proposals. Run the workflow from Codex or a terminal. Applying and testing changes is **human-only**.
+
+**[v0.22.0](https://github.com/yaoxiaocong-sketch/nlp-refinement/releases/tag/v0.22.0)** · [Python package](https://pypi.org/project/nlp-refinement-cli/0.22.0/) · [First review](#first-review) · [Recheck a cross-file candidate](#recheck-a-cross-file-candidate)
+
+In v0.22.0 the review asks **who makes the decision**. A Skill that chooses an input needs enough information to choose correctly. A Skill that forwards a user-supplied value can rely on the controller to reject invalid input and explain what to do next.
+
+## Install or upgrade
+
+Use Python 3.11 or later. Model-backed reviews require an authenticated Codex CLI on `PATH` with access to `gpt-6.3-astra`. The Plugin supplies the Skills. The Python package supplies the controller.
+
+### Codex Plugin
+
+For a new installation, register the release and install the Plugin.
 
 ```sh
-nlp-refinement-controller start
-nlp-refinement-controller status
-nlp-refinement-controller resume
+codex plugin marketplace add https://github.com/yaoxiaocong-sketch/nlp-refinement.git --ref v0.22.0
+codex plugin add nlp-refinement-cli@nlp-refinement
+codex plugin list --marketplace nlp-refinement --json
 ```
 
-The same commands back the Codex Plugin Skill `$nlp-review-propose`. Invoking the Skill alone shows four actions: start a review, view progress or results, resume a review, or view restricted-file records. An explicit action runs directly. Status lists existing batches by ID, creation time and status. When several batches can resume, choose a listed batch in the Skill or run `nlp-refinement-controller resume BATCH_ID` in the terminal. A completed review with zero findings shows its counts. Human decisions concern final assessed proposals. Start reviews all AUTO assets from nl-artifact-policy/v1. Recognized assets over 1,000,000 bytes or outside strict UTF-8 are reported separately. The maintainer can inspect grouped restriction events across projects in the local ledger with `nlp-refinement capability-review status`.
+Open a new Codex session and run `$nlp-refine-setup`. Review the installation preview, then select a matching existing controller or confirm the pinned installation. See [runtime setup](docs/RUNTIME_BOOTSTRAP.md) for details.
 
-For interface instructions, distinguish choosing a valid input from forwarding a value supplied by someone else. When the controller safely rejects invalid input and returns an actionable result, the forwarding step need not duplicate its checks. When the caller must choose or construct a valid input, the instructions must provide enough information to do so.
+**Upgrading from an older tag?** Run `codex plugin marketplace list` first. Refreshing a pinned marketplace keeps its tag. If `nlp-refinement` points to this repository at an older tag, run `codex plugin marketplace remove nlp-refinement`, repeat the installation commands above and run setup again. Keep custom marketplace sources intact. Upgrading Python alone leaves the Plugin and its registration unchanged.
 
-Use `nlp-refinement-controller --brief start` for compact findings and report links. The controller still runs all verification stages and writes the full reports.
+### Terminal only
 
-The reviewer identifies candidates. Before accepting the review, the controller sends each file's remaining candidates to a fresh, tool-disabled defect verifier. This step receives the claims and evidence without proposed edits or severity ratings. The controller checks quote membership, proof requirements and current snapshots. Only supported findings owned by the NL file reach the proposer. An independent assessor then checks the committed draft and original premise. Execution permissions come from the invoking environment.
+In your chosen Python environment, install the pinned CLI and check which controller the shell resolves.
 
-### Candidate checks
+```sh
+python3 -m pip install "nlp-refinement-cli==0.22.0"
+nlp-refinement-controller runtime-identity
+```
 
-M0+E is the default. Only an accurate, supported claim about the reviewed file goes directly to independent verification. For other first-pass results, the verifier revisits the relevant instruction in the same response. It can report a new finding about the same problem, explain why no change is needed, or request specific evidence. A replacement has its own identity and must pass the evidence checks and independent verification. The original remains in the review history. A failed independent check does not reinstate an earlier candidate.
+Check `distribution_version` for `0.22.0`, `executable` for the intended path and `interface_version` for `nlp-refinement-batch-codex-exec/v1`.
 
-The CLI exposes these checks in `candidate_rechecks` and specific requests in `evidence_requests`. A request and a finding can coexist. Reviewers should check whether an external contract already supplies the information before adding instructions. Missing access to a source alone does not establish an instruction defect.
+## First review
 
-### Evidence for a new review
+Change into the **target project root**. To preview the inventory locally without calling a model, run `nlp-refinement scan .`.
 
-Run `nlp-refinement-controller start`. New batches use a single M0+E workflow. Before the reviewer proposes candidates, the controller searches eligible project files using filenames and identifiers in the selected artifacts. It first matches project-relative paths or unique bare filenames against the eligible source and contract index. Use a quoted path for spaces or non-ASCII names. If indexing is incomplete, use an exact path such as `./reply.contract.md`. Named files up to 6,500 characters share the lookup budget with symbol matches. Larger files can still supply matching excerpts. The reviewer receives matching excerpts and explicitly supplied source and contract snapshots that fit the remaining packet budget. These references are shared within the reviewer packet. Automatic contract discovery requires a recognizable path such as `contracts/list-v3.md` or `list.contract.md`. Use `--verify-source contract:list-v3.md` for an otherwise unmarked contract. When the reviewer returns candidates, the controller collects matching project evidence before the verifier’s first turn. It uses identifiers and CLI options from the candidates to search source, callers, named contracts and tests. The first verification packet contains the original text and any matching excerpts. This lookup requires no preliminary model judgment. The older `--verify-project` flag remains accepted for compatibility.
+The controller reviews all AUTO artifacts under `nl-artifact-policy/v1`. Examples include `AGENTS.md`, `.agents/skills/<name>/SKILL.md` and `.codex/prompts/<name>.md`. A general README alone does not qualify. Recognized files over 1,000,000 bytes or outside strict UTF-8 appear separately as restricted files.
+
+**Before starting**, check that you can share the selected text and project evidence with the model. The local controller sends artifact snapshots, matching project excerpts and applicable supplied evidence through Codex. The inventory preview does not enumerate every excerpt a review may retrieve.
+
+- **In Codex**, invoke `$nlp-review-propose` and choose to start, check progress or results, resume, or inspect restricted files. An explicit action runs directly.
+- **In a terminal**, start a new batch with the command below. Keep the batch ID. Omit `--brief` for more detail. Compact output preserves the checks and full reports.
+
+```sh
+nlp-refinement-controller --brief start --output tui-final
+```
+
+### Find results or resume
+
+Run the relevant command from the same project. Replace `BATCH_ID` with an ID from the status list.
+
+| Task | Command |
+| --- | --- |
+| List batches | `nlp-refinement-controller status` |
+| Inspect a batch | `nlp-refinement-controller status BATCH_ID` |
+| Resume unfinished work from committed records | `nlp-refinement-controller resume BATCH_ID` |
+| Rebuild Markdown reports from the ledger | `nlp-refinement-controller reports BATCH_ID` |
+| Inspect local restriction records across projects | `nlp-refinement capability-review status` |
+
+Status and report export use saved results without model calls. Each stage with accepted records produces a report. A clean review has only a review report. Accepted drafts and assessments add their own reports. A rejected response stops downstream work. Inspect the diagnostic before resuming.
+
+Both commands use owner-local state under `~/.codex/nlp-refinement-batch-exec-v2`. To override it, put `--state-root /absolute/path` before the subcommand or set `NLP_REFINEMENT_CONTROLLER_STATE_ROOT` or `NLP_REFINEMENT_STATE_ROOT` in that order of precedence. Keep the state and target directory trees disjoint and reuse the same state root on every call.
+
+### Recheck a cross-file candidate
+
+Find the pending candidate in `cross_file_coverage.unresolved_candidates`. Use its fingerprint, since a short finding ID such as `F-001` can recur across files. The controller selects a sole pending candidate automatically. For `CHOOSE_PENDING_CANDIDATE`, choose one of the listed fingerprints. For `NO_RECHECKABLE_CANDIDATE`, stop.
+
+```sh
+nlp-refinement-controller start --recheck BATCH_ID --candidate FINGERPRINT --evidence /absolute/owner-local/receipt.json
+```
+
+Use a [cross-observation/v1 receipt](docs/CROSS_FILE_REVIEW_ACCEPTANCE.md) bound to the original batch, fingerprint and source snapshots. Store it outside the project. Omit `--evidence` to check for newly recognizable evidence. The `defect-observation/v1` and `v2` receipts below belong to new batches.
+
+## How findings reach a proposal
+
+New batches use M0+E with V12 citation checks. Project search runs by default before the reviewer and again for candidates before the first verification decision. The compatibility flag `--verify-project` is optional. Search can return no matches.
+
+| Stage | Decision |
+| --- | --- |
+| A · Reviewer | Identify candidate defects and quote the target and any required supporting files. |
+| B · Verifier | Test the original claim against the instructions and available evidence. Revisit the text if the claim fails. |
+| C · Independent check | Reconstruct the claim from the collected snapshots without B’s verdict or a new project search. |
+| D · Proposer | Draft edits for confirmed findings owned by the reviewed instructions. |
+| E · Independent assessor | Check the draft against the original premise, score it and recommend whether to adopt it. |
+
+A replacement claim gets its own identity and independent check. The original stays in history. The verifier can also conclude that no change is needed or request evidence. See `candidate_rechecks` and `evidence_requests` in the results. Missing access to a source alone cannot establish a defect.
+
+The controller checks the expectation, trigger, execution path, residual risk after protection and outcome. A qualifying disagreement about the scope of cited proof can trigger one fresh pair of checks. Claims that remain unresolved stay pending. A cached first judgment still requires independent reconstruction.
+
+Model turns use fresh contexts with tools disabled. Separate contexts and `no_target_write_attestation` describe the protocol. They cannot establish OS isolation, host-enforced identity or runtime effectiveness.
+
+## Evidence reference
+
+<details>
+<summary>Automatic lookup, investigation limits and explicit source files</summary>
+
+The controller searches eligible project files using filenames and identifiers in the selected artifacts. It first matches project-relative paths or unique bare filenames against the eligible source and contract index. Use a quoted path for spaces or non-ASCII names. If indexing is incomplete, use an exact path such as `./reply.contract.md`. Named files up to 6,500 characters share the lookup budget with symbol matches. Larger files can still supply matching excerpts. The reviewer receives matching excerpts and explicitly supplied source and contract snapshots that fit the remaining packet budget. These references are shared within the reviewer packet. Automatic contract discovery requires a recognizable path such as `contracts/list-v3.md` or `list.contract.md`. Use `--verify-source contract:list-v3.md` for an otherwise unmarked contract. When the reviewer returns candidates, the controller collects matching project evidence before the verifier’s first turn. It uses identifiers and CLI options from the candidates to search source, callers, named contracts and tests. The first verification packet contains the original text and any matching excerpts. This lookup requires no preliminary model judgment. The older `--verify-project` flag remains accepted for compatibility.
 
 For A, eligible Python source can supply a unique top-level entry and up to two direct call edges. The controller parses syntax only. It follows same-module functions and explicit imports, including simple aliases, using the remaining search budget. It does not resolve an unbound callee by choosing a same-named function elsewhere. Dynamic dispatch, runtime overrides, missing modules and code outside parser limits can leave this path incomplete. Ordinary identifier matching remains available. A match does not establish that a protection runs.
 
@@ -41,6 +116,11 @@ nlp-refinement-controller start --verify-source source:src/status.py --verify-so
 ```
 
 Supported kinds are `source`, `contract`, `requirement` and `test`. Use up to eight regular project-relative UTF-8 files totaling at most 128,000 bytes. The controller reads them as data and checks their hashes again on resume. Use a new batch to change the evidence selection. A test fixture alone cannot establish that a producer emits the simulated input.
+
+</details>
+
+<details>
+<summary>New-batch observation receipts and history lookup</summary>
 
 For an observed incident, add `--verify-receipt /absolute/path/to/receipt.json`. The receipt is an owner-supplied account scoped to one target outside the control of the reviewed text. Store the file outside the project, at most 32,000 bytes. Replace the examples below with actual observations and SHA-256 hashes of exact file bytes. Use an empty `source_snapshots` object if no additional files were selected.
 
@@ -60,12 +140,6 @@ For an observed incident, add `--verify-receipt /absolute/path/to/receipt.json`.
 
 Use `isolated-experiment` for simulated runs. The controller verifies file bindings. The maintainer attests to the observations. The review report records the scope, evidence references, counterchecks and outcomes. `defect_counts` describes pre-proposal decisions, while `review_counts` reflects the final findings and proposals. Unresolved claims appear under `pending_verification`. Only an identical group of independently confirmed refutations can supply a cached first pass within the project. Owner receipts require a fresh judgment. Older batches keep their original records.
 
-A decisive first pass triggers one fresh, tool-disabled reconstruction per artifact. It receives the original claims and evidence without the previous judgment. The controller checks the expectation, trigger, execution path, residual risk after protection and outcome. Conflicting conclusions stay pending. A cache hit still requires this reconstruction. Disputed entries are superseded without rewriting the historical report. Separate contexts can make the same reasoning error.
-
-For a conditional finding, establish a reachable producer state and trace the reviewed instructions through applicable exceptions to their logical consequence. A claim that an incident actually happened needs the input and final result from the same owner observation. The review records the proof scope and the controller decision before independent reconstruction. Historical batches retain their original evidence.
-
-Protection may block the consequence completely, leave a specific path open, be absent within the checked scope, or remain unknown. The last case stays pending. The narrower `runtime-unknown` status covers an explicit instruction defect with uncertain external safeguards. It requires citations to the target rule for expectation, path and consequence. The report identifies this limitation.
-
 For history lookup, import a `defect-observation/v2` receipt in the original batch. Keep all v1 fields and add nonempty strings `run_id`, `component`, `runtime_sha256` (lowercase hex digest of the runtime file), `interface_result` and `persisted_result`. Keep the final user-visible result in `observed_result`. In a later batch use the same selected sources and supply the following pair instead of a receipt.
 
 ```sh
@@ -73,6 +147,15 @@ nlp-refinement-controller start --verify-history 1.2.3 --verify-runtime /absolut
 ```
 
 The controller hashes the file without executing it. This checks the owner's stated file identity. It cannot attest which process produced the observation. Only retained primary v2 receipts from the same project with matching target, snapshots, version and runtime digest qualify. More than four distinct matches stop selection. Matching observations become part of the new batch's saved evidence and may be sent to the verifier. The verifier must cite one observation consistently. Project investigation repeats the search before reusing any previous refutation.
+
+</details>
+
+<details>
+<summary>Protection checks, dispatch limits and response validation</summary>
+
+For a conditional finding, establish a reachable producer state and trace the reviewed instructions through applicable exceptions to their logical consequence. A claim that an incident actually happened needs the input and final result from the same owner observation. The review records the proof scope and the controller decision before independent reconstruction. Historical batches retain their original evidence.
+
+Protection may block the consequence completely, leave a specific path open, be absent within the checked scope, or remain unknown. The last case stays pending. The narrower `runtime-unknown` status covers an explicit instruction defect with uncertain external safeguards. It requires citations to the target rule for expectation, path and consequence. The report identifies this limitation.
 
 Proposal reports count changed clauses, conditional and exception markers and reference changes in the edited span. The assessor considers necessity and simpler alternatives. Marker counts are descriptive and carry no automatic score.
 
@@ -86,31 +169,20 @@ For a finding, the primary quote belongs to the proposed edit target. The review
 
 For proposals and assessments, each response identifies the dispatched artifact with an attempt-specific member reference and each finding with its finding ID. The root binds the snapshot, review, path and exact draft from the dispatch receipt. The proposer supplies the edit and its rationale. The assessor supplies eight component scores, a recommendation and a reason per finding. The root validates the score ranges, sums the scores and enforces the minimums for a positive recommendation. A high score still permits an independent negative recommendation.
 
-The final result links one Markdown report per stage with accepted records. A clean review links the review report alone. An accepted draft adds the proposal report, and an accepted independent assessment adds the assessment report. Run `nlp-refinement-controller reports BATCH_ID` to rebuild them from the project's ledger. Each report retains the accepted evidence, changes or assessment. A rejection includes a diagnostic; resume explicitly retries the unfinished stage. The no_target_write_attestation describes the human-only protocol. A person decides whether to apply and test any proposed edit.
+</details>
 
-The two entry points share owner-local state under `~/.codex/nlp-refinement-batch-exec-v2`. Set `NLP_REFINEMENT_STATE_ROOT` for an alternate location outside the target (the controller-specific override also applies to both commands). Old development ledgers require an explicit reset or a new location. See [the integration criteria](docs/WORKFLOW_INTEGRATION_ACCEPTANCE.md).
+## Verify a source checkout
 
-## Installation and verification
-
-Install the Plugin from the project's Codex marketplace:
-
-```sh
-codex plugin marketplace add https://github.com/yaoxiaocong-sketch/nlp-refinement.git
-codex plugin add nlp-refinement-cli@nlp-refinement
-```
-
-In a new Codex session, use `$nlp-refine-setup` to preview and confirm the pinned CLI installation. For a terminal-only installation, install `nlp-refinement-cli==0.22.0` from PyPI. Verify that `nlp-refinement-controller runtime-identity` reports version `0.22.0`, the intended executable and interface `nlp-refinement-batch-codex-exec/v1`.
+Run these offline checks from the repository root.
 
 ```sh
 python3 -m unittest discover -s tests -v
 python3 scripts/validate_m0_contract.py
 ```
 
-### V12 verification and maintainer checks
-
 `python3 scripts/lint_evidence.py` checks evidence retrieval and handoff offline using isolated fixtures and a simulated model transport. It checks named sources, contracts, counterevidence, budget limits, stale snapshots, and the actual packets delivered to each role. Required checks that fail, disappear or skip return a nonzero exit code. The M0 contract command runs the same lint in CI. Passing this lint establishes coverage of the fixtures only. Model recall and decision quality require separate live evaluation.
 
-New reviews use V12 within M0+E. The controller resolves citations against the current snapshot. An independent check distinguishes related findings, separate issues and uncertain links. Only confirmed findings enter proposal generation. Existing batches retain their recorded scope.
+### Maintainer acceptance
 
 The commands above work in a public checkout. The following maintainer checks also require private V12 archives under `variants/astra-isolated-20261221/`. These data are excluded from the release. Run live checks only when sharing these isolated samples with the model is authorized.
 

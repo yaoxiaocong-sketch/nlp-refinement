@@ -3,6 +3,8 @@ name: nlp-review-propose
 description: Review this project's NL artifacts using Codex CLI, read accepted findings and independent human-only proposals, or resume a batch.
 ---
 
+After menu selection or an explicit action, default to the invocation cwd, including a single Skill or a collection of Skills. Omit `--target` in this case. When the user names a review directory, resolve it against the invocation cwd and pass `--target ABSOLUTE_DIRECTORY` before every controller subcommand for that directory (including status, resume, recheck and reports). Keep runtime diagnostics and maintenance separate. For multiple directories use separate batches. Before a new review run the verified controller's `preview` with the same directory options as start and show the AUTO paths, restrictions and blocked entries. For preview alone stop there. For explicitly requested additional NL files repeat `--include RELATIVE_PATH` after both preview and start. This adds to AUTO. If the user requested a narrower selection than the inventory, stop and explain the extra scope. If the controller rejects these options report that this installation lacks directory support. Never substitute cwd for a requested directory.
+
 When the user invokes this Skill without an action, display the four numbered choices below with their descriptions, invite a reply by number or name, and wait. Display only the menu at this point, before any shell command or identity check. An explicit action goes directly to the corresponding operation.
 
 | Choice | Description shown to the user | Command after selection |

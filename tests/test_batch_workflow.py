@@ -1284,6 +1284,19 @@ class BatchTests(unittest.TestCase):
                     self.assertEqual(history["report_roles"], ["review", "proposal"][:index])
             guide.write_bytes(packaged.joinpath(role + ".md").read_bytes())
 
+    def test_external_directory_batch_uses_target_for_review_and_reports(self):
+        target = self.root.parent / "external skills"
+        target.mkdir()
+        for name in ("SKILL.md", "custom.txt"):
+            (target / name).write_text("clean\n")
+        args = ["--target", str(target)]
+        result = self.cli(*args, "start", "--include", "custom.txt", "--output", "tui-final")
+        batch = result["batch_id"]
+        self.assertEqual(self.calls, [("reviewer", 2)])
+        self.assertEqual(self.cli("status")["batches"], [])
+        self.assertIn("review", self.cli(*args, "reports", batch)["reports"])
+        self.assertEqual(self.cli("reports", batch, expected=2)["disposition"], "PROJECT_MISMATCH")
+
     def test_clean_review_only_exports_review_and_ignores_legacy_report_files(self):
         for artifact in self.root.rglob("AGENTS.md"):
             artifact.write_text("clean\n")

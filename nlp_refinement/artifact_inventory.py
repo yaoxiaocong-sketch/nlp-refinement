@@ -229,12 +229,54 @@ def _read_auto_file(path: Path) -> tuple[bytes | None, int, str | None]:
         os.close(descriptor)
 
 
-def scan_artifact_inventory(root: Path) -> dict[str, Any]:
+_DIRECTORY_TYPES = {**_ALLOWED_EXTENSIONS, ".txt": "text", ".prompt": "text",
+                    ".mdx": "markdown", ".rst": "text", ".markdown": "markdown"}
+
+
+def _directory_rule(relative: str, root: Path, included: set[str]):
+    path = Path(relative)
+    name = path.name
+    parent = (root / path).parent
+
+    def portable(kind):
+        return _rule("directory", "1", "directory-" + kind, kind)
+
+    if name == "SKILL.md":
+        return portable("skill")
+    if parent.name == "agents" and name in {"openai.yaml", "openai.yml"} and parent != root:
+        skill = parent.parent / "SKILL.md"
+        if not skill.is_symlink() and skill.is_file():
+            return portable("skill_sidecar")
+    if parent.name.lower() == "agents" and path.suffix in {".toml", ".md"}:
+        return portable("agent_definition")
+    if name.endswith((".prompt.md", ".prompt.txt", ".prompt")) or (
+            path.suffix.lower() in {".md", ".txt", ".mdx", ".markdown"}
+            and "prompts" in {part.lower() for part in (root.name, *path.parts[:-1])}):
+        return portable("prompt")
+    if name in {"CLAUDE.md", "GEMINI.md", "copilot-instructions.md"} or name.endswith(".instructions.md"):
+        return portable("agent_instructions")
+    for marker in (".codex", ".codex-plugin", ".agents"):
+        if marker in path.parts:
+            index = path.parts.index(marker)
+            match = _codex_rule("/".join(path.parts[index:]), root.joinpath(*path.parts[:index]))
+            if match:
+                return match
+        if root.name == marker:
+            match = _codex_rule(marker + "/" + relative, root.parent)
+            if match:
+                return match
+    return portable("custom") if relative in included else None
+
+
+def scan_artifact_inventory(root: Path, *, directory=False, include=()) -> dict[str, Any]:
     """Return a deterministic policy inventory without writing to ``root``."""
     if root.is_symlink() or not root.is_dir():
         raise ValueError("scan root must be a non-symlink directory")
     resolved_root = root.resolve(strict=True)
     declared, declaration_sha256 = _load_declaration(resolved_root)
+    included = set(include)
+    if any(not directory or not _canonical_relative(item) for item in included):
+        raise ValueError("INVALID_INCLUDE")
     auto: list[dict[str, Any]] = []
     restricted: list[dict[str, Any]] = []
     excluded: list[dict[str, str]] = []
@@ -243,12 +285,12 @@ def scan_artifact_inventory(root: Path) -> dict[str, Any]:
     def exclude(relative_path: str, reason: str) -> None:
         excluded.append({"relative_path": relative_path, "reason": reason})
 
-    def visit(directory: Path) -> None:
+    def visit(folder: Path) -> None:
         try:
-            with os.scandir(directory) as iterator:
+            with os.scandir(folder) as iterator:
                 entries = sorted(iterator, key=lambda entry: entry.name)
         except OSError:
-            relative = directory.relative_to(resolved_root).as_posix()
+            relative = folder.relative_to(resolved_root).as_posix()
             blocked.append({"relative_path": "./" if relative == "." else relative + "/", "reason": "unreadable-directory"})
             return
         for entry in entries:
@@ -277,13 +319,15 @@ def scan_artifact_inventory(root: Path) -> dict[str, Any]:
                 exclude(relative, "excluded-filename")
                 continue
             rule = declared.get(relative) or _provider_rule(relative, resolved_root)
+            if rule is None and directory:
+                rule = _directory_rule(relative, resolved_root, included)
             if rule is None:
                 exclude(relative, "no-policy-rule")
                 continue
-            if any(part in _SUPPRESSED_DIRECTORIES for part in relative.split("/")[:-1]) and relative not in declared:
+            if any(part in _SUPPRESSED_DIRECTORIES for part in relative.split("/")[:-1]) and relative not in declared and relative not in included:
                 exclude(relative, "suppressed-directory")
                 continue
-            artifact_type = _ALLOWED_EXTENSIONS.get(path.suffix.lower())
+            artifact_type = (_DIRECTORY_TYPES if directory else _ALLOWED_EXTENSIONS).get(path.suffix.lower())
             if artifact_type is None:
                 exclude(relative, "unsupported-extension")
                 continue
@@ -305,9 +349,13 @@ def scan_artifact_inventory(root: Path) -> dict[str, Any]:
             auto.append(base | {"artifact_type": artifact_type, "sha256": hashlib.sha256(data).hexdigest(), "utf8_status": "valid", "format_status": _format_status(artifact_type, text)})
 
     visit(resolved_root)
+    if included.difference(row["relative_path"] for row in auto + restricted):
+        raise ValueError("INCLUDE_UNAVAILABLE")
     for collection in (auto, restricted, excluded, blocked):
         collection.sort(key=lambda entry: str(entry["relative_path"]))
     selection = {"schema_version": INVENTORY_SCHEMA_VERSION, "policy_id": POLICY_ID, "policy_sha256": POLICY_SHA256, "declaration_sha256": declaration_sha256, "auto": auto}
+    if directory:
+        selection["directory_policy"] = "directory/v1"
     inventory_hash = hashlib.sha256((_SELECTION_DOMAIN + json.dumps(selection, ensure_ascii=False, sort_keys=True, separators=(",", ":"))).encode("utf-8")).hexdigest()
     return {
         "schema_version": INVENTORY_SCHEMA_VERSION,

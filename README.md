@@ -2,7 +2,7 @@
 
 Review natural-language instructions in a repository, trace findings to evidence and get independently assessed edit proposals. Run the workflow from Codex or a terminal. Applying and testing changes is **human-only**.
 
-**[v0.22.2](https://github.com/yaoxiaocong-sketch/nlp-refinement/releases/tag/v0.22.2)** · [Python package](https://pypi.org/project/nlp-refinement-cli/0.22.2/) · [First review](#first-review) · [Recheck a cross-file candidate](#recheck-a-cross-file-candidate)
+**[v0.23.0](https://github.com/yaoxiaocong-sketch/nlp-refinement/releases/tag/v0.23.0)** · [Python package](https://pypi.org/project/nlp-refinement-cli/0.23.0/) · [First review](#first-review) · [Recheck a cross-file candidate](#recheck-a-cross-file-candidate)
 
 The review asks **who makes the decision**. A Skill that chooses an input needs enough information to choose correctly. A Skill that forwards a user-supplied value can rely on the controller to reject invalid input and explain what to do next.
 
@@ -15,7 +15,7 @@ Use Python 3.11 or later. Model-backed reviews require an authenticated Codex CL
 For a new installation, register the release and install the Plugin.
 
 ```sh
-codex plugin marketplace add https://github.com/yaoxiaocong-sketch/nlp-refinement.git --ref v0.22.2
+codex plugin marketplace add https://github.com/yaoxiaocong-sketch/nlp-refinement.git --ref v0.23.0
 codex plugin add nlp-refinement-cli@nlp-refinement
 codex plugin list --marketplace nlp-refinement --json
 ```
@@ -29,15 +29,29 @@ Open a new Codex session and run `$nlp-refine-setup`. Review the installation pr
 In your chosen Python environment, install the pinned CLI and check which controller the shell resolves.
 
 ```sh
-python3 -m pip install "nlp-refinement-cli==0.22.2"
+python3 -m pip install "nlp-refinement-cli==0.23.0"
 nlp-refinement-controller runtime-identity
 ```
 
-Check `distribution_version` for `0.22.2`, `executable` for the intended path and `interface_version` for `nlp-refinement-batch-codex-exec/v1`.
+Check `distribution_version` for `0.23.0`, `executable` for the intended path and `interface_version` for `nlp-refinement-batch-codex-exec/v1`.
+
+## Review a directory from anywhere
+
+Open Codex in the directory you want to review, enter `$nlp-review-propose` and choose **1 · 开始审查**. The controller defaults to the current directory. To review another directory, name it in the request or use `--target`. Both use the same discovery rules.
+
+```sh
+nlp-refinement-controller --target "$HOME/.codex/skills/root-cause-investigator" preview
+nlp-refinement-controller --target "$HOME/.codex/skills/root-cause-investigator" start --output tui-final
+nlp-refinement-controller --target "$HOME/.codex/skills/root-cause-investigator" status
+```
+
+Use the same target for resume, reports and rechecks. Each directory has its own batch history. Keep state outside the target. Preview is local and creates no batch. Start rescans and sends all eligible files and matching project excerpts to the model. Choose a narrow directory you can share.
+
+The controller recognizes standard project artifacts plus SKILL.md and sibling agents/openai.yaml or yml, agents/*.toml and agents/*.md, prompt text in prompts/ trees, *.prompt, *.prompt.md, *.prompt.txt, CLAUDE.md, GEMINI.md, copilot-instructions.md, *.instructions.md and nested Codex layouts. Ordinary prose is not inferred from contents. Add custom files with repeated `--include 'relative/file.txt'` after both preview and start. Supported suffixes are md, markdown, mdx, rst, txt, prompt, json, yaml, yml and toml. This adds to AUTO and can opt files in suppressed folders such as docs into review. Links and hard exclusions remain excluded.
 
 ## First review
 
-Change into the **target project root**. To preview the inventory locally without calling a model, run `nlp-refinement scan .`.
+Change into the **target directory**. To preview the controller inventory locally without calling a model, run `nlp-refinement-controller preview`. The separate `nlp-refinement scan .` command uses the legacy project policy.
 
 The controller reviews all AUTO artifacts under `nl-artifact-policy/v1`. Examples include `AGENTS.md`, `.agents/skills/<name>/SKILL.md` and `.codex/prompts/<name>.md`. A general README alone does not qualify. Recognized files over 1,000,000 bytes or outside strict UTF-8 appear separately as restricted files.
 

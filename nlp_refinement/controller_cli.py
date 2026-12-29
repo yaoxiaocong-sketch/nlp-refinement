@@ -98,8 +98,8 @@ def _observe_restricted(store: StateStore, root: Path, inventory: dict[str, Any]
         )
 
 
-def _create_batch(store: StateStore, root: Path, *, only_path=None) -> dict[str, Any]:
-    inventory = scan_artifact_inventory(root)
+def _create_batch(store: StateStore, root: Path, *, only_path=None, include=()) -> dict[str, Any]:
+    inventory = scan_artifact_inventory(root, directory=True, include=include)
     _observe_restricted(store, root, inventory)
     selected = [entry for entry in inventory["auto"] if only_path is None or entry["relative_path"] == only_path]
     if not selected:
@@ -132,7 +132,7 @@ def _create_batch(store: StateStore, root: Path, *, only_path=None) -> dict[str,
             },
             str(candidate["relative_path"]),
         ))
-    if scan_artifact_inventory(root)["inventory_hash"] != inventory["inventory_hash"]:
+    if scan_artifact_inventory(root, directory=True, include=include)["inventory_hash"] != inventory["inventory_hash"]:
         raise ControllerInputError("INVENTORY_STALE")
     batch = store.create_batch_with_ready_children(
         {"batch_id": batch_id, "project_key": key, "inventory_hash": inventory["inventory_hash"]},
@@ -193,7 +193,8 @@ def prepare_cross_followup(store, root, project, args, resumable):
     if resumable:
         return {"disposition": "RESUME_REQUIRED", "candidates": resumable}
     with store.phase_transaction():
-        prepared = _create_batch(store, root, only_path=member["relative_path"])
+        path = member["relative_path"]
+        prepared = _create_batch(store, root, only_path=path, include=[path])
         if prepared["disposition"] != "BATCH_CREATED":
             return prepared
         batch = prepared["batch"]
@@ -471,11 +472,12 @@ def _batch_view(store, batch, write, listing_only):
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="nlp-refinement-controller")
     parser.add_argument("--version", action="version", version=CLI_VERSION)
+    parser.add_argument("--target", type=Path, help="Directory to review (default: current directory)")
     parser.add_argument("--state-root", type=Path, default=default_controller_state_root())
     parser.add_argument("--brief", action="store_true", help="Return compact findings and current report links")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("runtime-identity", help="report the machine-readable controller interface without creating state")
-    start = commands.add_parser("start", help="Review the cwd with automatic project search. Matching excerpts go to the model.")
+    start = commands.add_parser("start", help="Review the target directory with automatic project search. Matching excerpts go to the model.")
     start.add_argument("--verify-project", action="store_true",
                        help="Compatibility option. Project search is enabled by default.")
     start.add_argument("--recheck", metavar="BATCH_ID", help="Recheck a saved cross-file candidate with new evidence")
@@ -487,10 +489,13 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--verify-history", metavar="VERSION", help="Look up retained v2 observations for this version")
     start.add_argument("--verify-runtime", type=Path, help="Absolute runtime file to hash without executing it")
     start.add_argument("--output", choices=OUTPUT_MODES, default="jsonl")
-    resume = commands.add_parser("resume", help="drain the one resumable Batch for the invocation cwd")
+    preview = commands.add_parser("preview", help="List local inventory without dispatch or state")
+    for command in (preview, start):
+        command.add_argument("--include", action="append", default=[], help="Additional target-relative NL file")
+    resume = commands.add_parser("resume", help="drain the one resumable Batch for the target directory")
     resume.add_argument("batch_id", nargs="?")
     resume.add_argument("--output", choices=OUTPUT_MODES, default="jsonl")
-    commands.add_parser("status", help="show batch status for the invocation cwd").add_argument("batch_id", nargs="?")
+    commands.add_parser("status", help="show batch status for the target directory").add_argument("batch_id", nargs="?")
     commands.add_parser("reports", help="export accepted records for a batch in this project").add_argument("batch_id")
     return parser
 
@@ -501,7 +506,7 @@ def validate_start_options(args: argparse.Namespace) -> None:
         raise ControllerInputError("RECHECK_BATCH_REQUIRED")
     if (args.verify_history is None) != (args.verify_runtime is None):
         raise ControllerInputError("HISTORY_VERSION_AND_RUNTIME_REQUIRED")
-    if args.recheck and (args.verify_source or args.verify_receipt or args.verify_runtime):
+    if args.recheck and (args.include or args.verify_source or args.verify_receipt or args.verify_runtime):
         raise ControllerInputError("USE_CROSS_OBSERVATION_FOR_RECHECK")
 
 
@@ -512,7 +517,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "runtime-identity":
             _output({"command": args.command, **_controller_identity()})
             return 0
-        root = Path.cwd().resolve(strict=True)
+        target = args.target.expanduser() if args.target else Path.cwd()
+        if target.is_symlink() or not target.is_dir():
+            raise ControllerInputError("INVALID_TARGET")
+        root = target.resolve(strict=True)
+        if args.command == "preview":
+            inventory = scan_artifact_inventory(root, directory=True, include=args.include)
+            _output({"command": "preview", "root": str(root), "inventory": inventory})
+            return 0
         state = args.state_root.expanduser().resolve()
         if state.is_relative_to(root) or root.is_relative_to(state):
             raise ControllerInputError("TARGET_AND_STATE_MUST_BE_DISJOINT")
@@ -575,7 +587,7 @@ def main(argv: list[str] | None = None) -> int:
                         selection["history_version"] = args.verify_history
                     selection["project"] = True
                     with store.phase_transaction():
-                        prepared = _create_batch(store, root)
+                        prepared = _create_batch(store, root, include=args.include)
                         if prepared["disposition"] == "BATCH_CREATED":
                             evidence_broker.bind(store, prepared["batch"], selection)
                 if prepared["disposition"] != "BATCH_CREATED":
